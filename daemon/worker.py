@@ -102,13 +102,19 @@ class OutboundWorker:
             self.turns = SpeechTurn(self.speech.transcribe, max_pending=1)
 
         async def state_changed(state):
-            if self.call is call and getattr(state, 'name', None) == 'ANSWERED':
+            if self.call is not call or self.state in ('ENDED', 'FAILED', 'BUSY'):
+                return
+            name = getattr(state, 'name', None)
+            if name in ('ENDED', 'FAILED', 'BUSY'):
+                self.state = name
+                self.stop_monitor()
+            elif name == 'ANSWERED':
                 self.state = 'ANSWERED'
                 if self.turns is not None and self.monitor is None:
                     self.monitor = asyncio.create_task(monitor_rtp(call, self.turns))
 
         async def ended(_reason):
-            if self.call is call:
+            if self.call is call and self.state not in ('FAILED', 'BUSY'):
                 self.stop_monitor()
                 self.state = 'ENDED'
 
@@ -149,12 +155,15 @@ class OutboundWorker:
             return 'FAILED'
         with tempfile.TemporaryDirectory(prefix='sip-voice-') as directory:
             wav = Path(directory) / 'reply.wav'
+            binary = os.environ.get('MIRA_SIP_PIPER') or str(Path.home() / 'data/piper-venv/bin/piper')
+            model = os.environ.get('MIRA_SIP_PIPER_MODEL') or str(
+                Path.home() / 'data/piper-voices/de_DE-kerstin-medium.onnx')
             proc = await asyncio.create_subprocess_exec(
-                'espeak-ng', '-v', 'de', '-w', wav, '--stdin',
+                binary, '--model', model, '--output-file', wav,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL)
             try:
-                await asyncio.wait_for(proc.communicate(text.encode()), 3)
+                await asyncio.wait_for(proc.communicate(text.encode() + b'\n'), 8)
             finally:
                 if proc.returncode is None:
                     proc.kill()
@@ -165,6 +174,11 @@ class OutboundWorker:
                 return 'NO_CALL'
             await call.call_handler.play(str(wav))
         return 'QUEUED'
+
+    def next_transcript(self, token):
+        if self.state != 'ANSWERED' or token != self.call_id:
+            return 'NO_CALL'
+        return self.speech.next() if self.speech else 'EMPTY'
 
     async def hangup(self):
         if not self.task or self.task.done():
@@ -217,15 +231,19 @@ async def run(secrets, output, qwen_language=None):
                     response = 'FAILED'
             elif request == 'TRANSCRIPT':
                 response = worker.speech.next() if worker.speech else 'EMPTY'
+            elif request.startswith('TRANSCRIPT '):
+                response = worker.next_transcript(request[11:])
             elif request == 'HANGUP':
                 response = await worker.hangup()
             elif request == 'STOP':
                 response = await worker.stop()
-            elif request.startswith('DIAL '):
-                number = request[5:]
+            elif request.startswith(('DIAL ', 'DIALID ')):
+                number = request.partition(' ')[2]
                 if not (7 <= len(number) <= 32 and number.isascii() and number.isdecimal()):
                     break
                 response = await worker.dial(number)
+                if response == 'DIALING' and request.startswith('DIALID '):
+                    response = 'CALL ' + worker.call_id
             else:
                 break
         except Exception:

@@ -1,12 +1,13 @@
 """Dog-side control client. Only the detached SIP worker registers with the PBX."""
 import asyncio
 import os
+import re
 from pathlib import Path
 import stat
 import sys
 
 from gdo.base.Logger import Logger
-from gdo.sip.connector.SIP import SIP as Transport, phone_dialstring
+from gdo.sip.connector.SIP import SIP as Transport, SIPCall, chatstream_begin
 
 
 class SIP(Transport):
@@ -26,6 +27,26 @@ class SIP(Transport):
             finally:
                 writer.close()
 
+    async def forward_transcript(self, session):
+        """Forward at most one turn, using the token pinned to this Dog channel."""
+        from gdo.audio.whisper import render_chatstream
+        token = session.call_id
+        if not re.fullmatch(r'[0-9a-f]{32}', token):
+            raise ValueError('Invalid call token.')
+        reply = await self.request('TRANSCRIPT ' + token, 3)
+        if reply in {'EMPTY', 'NO_CALL', 'ASR_UNAVAILABLE'}:
+            return reply
+        if not reply.startswith('TEXT '):
+            raise RuntimeError('Unexpected SIP transcript reply.')
+        text = ' '.join(bytes.fromhex(reply[5:]).decode().split())
+        if not text:
+            return 'EMPTY'
+        event = render_chatstream(int(session.channel.get_id()), token,
+                                  session.transcript_sequence, 'de', text)
+        session.transcript_sequence += 1
+        await self.emit(session, event)
+        return 'FORWARDED'
+
     async def gdo_connect(self):
         directory = self.socket.parent
         base = Path(__file__).resolve().parents[1]
@@ -42,6 +63,12 @@ class SIP(Transport):
                 # daemon's socket or retry a dial to discover its state.
                 binary = base / 'daemon/target/release/mira-sipd'
                 env = os.environ.copy()
+                from gdo.audio.module_audio import module_audio
+                audio = module_audio.instance()
+                for setting, key in [('audio_piper_binary', 'MIRA_SIP_PIPER'),
+                                     ('audio_piper_model_de', 'MIRA_SIP_PIPER_MODEL')]:
+                    if value := audio.get_config_val(setting):
+                        env.setdefault(key, value)
                 env['PYTHONPATH'] = os.pathsep.join(filter(None, (
                     str(base.parents[1]), env.get('PYTHONPATH'))))
                 self.child = await asyncio.create_subprocess_exec(
@@ -67,20 +94,65 @@ class SIP(Transport):
     async def gdo_disconnect(self, quit_message):
         # Leave the independently running daemon and any active call alone.
         self._connected = False
+        watchers = [s.task for s in self._calls.values() if s.task]
+        for task in watchers:
+            task.cancel()
+        await asyncio.gather(*watchers, return_exceptions=True)
 
-    async def gdo_call_phone(self, phone):
-        number = phone_dialstring(phone)
-        if number is None:
-            raise ValueError('Invalid phone number.')
+    async def gdo_call_number(self, number, user):
         if not self._connected:
             raise RuntimeError('SIP daemon is not connected.')
         try:
-            reply = await self.request('DIAL ' + number, 15)
+            reply = await self.request('DIALID ' + number, 15)
         except (OSError, UnicodeError) as error:
             self.connection_lost()
             raise RuntimeError('SIP daemon connection lost.') from error
-        if reply != 'DIALING':
+        match = re.fullmatch(r'CALL ([a-f0-9]{32})', reply)
+        if not match:
             raise RuntimeError('SIP daemon did not accept the call.')
+        token = match[1]
+        channel = self._server.get_or_create_channel('call-' + token, number, user)
+        await self._server.on_user_joined(user, channel)
+        await channel.on_user_joined(user)
+        session = SIPCall(None, user, channel, call_id=token, outgoing=True)
+        self._calls[channel.get_id()] = session
+        session.task = asyncio.create_task(self.watch_call(session))
+        return session
 
-    async def gdo_call_user(self, user):
-        await self.gdo_call_phone(user.get_setting_val('phone'))
+    async def watch_call(self, session):
+        try:
+            while self._connected:
+                if not session.chat_started:
+                    # Check STATUS first: an answer between these two reads
+                    # cannot be mistaken for a hangup.
+                    state = await self.request('STATUS', 3)
+                    identity = await self.request('CALLID', 3)
+                    if identity == 'CALL ' + session.call_id:
+                        session.chat_started = True
+                        await self.emit(session, chatstream_begin(session.channel.get_id()))
+                    elif identity != 'NO_CALL' or state != 'DIALING':
+                        break
+                if session.chat_started and await self.forward_transcript(session) == 'NO_CALL':
+                    break
+                await asyncio.sleep(.25)
+        except (OSError, ValueError, RuntimeError) as error:
+            Logger.warning(f'SIP call bridge stopped: {type(error).__name__}.')
+        finally:
+            await self.gdo_call_hanged_up(session)
+
+    async def _speak(self, session, text):
+        reply = ' '.join(text.split()).encode('utf-8')
+        if not session.chat_started or not 0 < len(reply) <= 1024:
+            raise RuntimeError('SIP reply unavailable or too long.')
+        if await self.request(f'SPEAK {session.call_id} {reply.hex()}', 12) != 'QUEUED':
+            raise RuntimeError('SIP reply was not queued.')
+
+    async def gdo_send_to_channel(self, msg):
+        session = self._calls.get(msg._env_channel.get_id()) if msg._env_channel else None
+        if not session:
+            raise RuntimeError('No active SIP call for this channel.')
+        await self._speak(session, msg._result)
+
+    async def gdo_send_to_user(self, msg, notice=False):
+        # A user may already be on another call when a delayed reply arrives.
+        raise RuntimeError('Address SIP replies to the exact call channel.')

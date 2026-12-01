@@ -48,7 +48,9 @@ outside Dog and Codex. The child reuses the existing Speedport compatibility
 code, rejects inbound calls, and doesn't invoke the agent bridge. For a spoken
 reply, capture the answered call's token with `CALLID` and send
 `SPEAK <that-token> <hex-encoded UTF-8 text>` to the private socket. This
-uses local German espeak-ng speech; `QUEUED` is not proof of audible playback.
+uses local German Piper speech with Dog's configured German voice; standalone
+workers can override the binary and model with `MIRA_SIP_PIPER` and
+`MIRA_SIP_PIPER_MODEL`. `QUEUED` is not proof of audible playback.
 Never look up a fresh token to deliver a delayed reply to an earlier call.
 No third-party Rust crates are needed.
 

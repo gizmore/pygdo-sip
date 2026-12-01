@@ -37,6 +37,24 @@ class FakeCall:
 
 
 class SipDaemonQwenTest(unittest.IsolatedAsyncioTestCase):
+    async def test_terminal_state_without_hangup_callback(self):
+        for final in ('ENDED', 'FAILED', 'BUSY'):
+            with self.subTest(final=final):
+                call = FakeCall()
+                connector = SimpleNamespace(_account=Mock(make_call=Mock(return_value=call)),
+                                            is_connected=lambda: True)
+                worker = OutboundWorker(connector, Mock())
+                await worker.dial('0000000')
+                try:
+                    await asyncio.wait_for(call.answered.wait(), 1)
+                    await call.state_changed(SimpleNamespace(name=final))
+                    await call.state_changed(SimpleNamespace(name='ANSWERED'))
+                    self.assertEqual(worker.state, final)
+                    self.assertIsNone(worker.monitor)
+                    self.assertEqual(worker.next_transcript(worker.call_id), 'NO_CALL')
+                finally:
+                    await worker.hangup()
+
     async def test_decoded_phone_frames_reach_shared_socket(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / 'qwen.sock'

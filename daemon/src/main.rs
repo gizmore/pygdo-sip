@@ -35,12 +35,14 @@ fn bounded_line(reader: &mut impl Read, max: usize) -> io::Result<String> {
 
 fn valid_request(request: &str) -> bool {
     matches!(request, "STATUS" | "TRANSCRIPT" | "HANGUP" | "STOP" | "CALLID")
+        || request.strip_prefix("TRANSCRIPT ").is_some_and(|id|
+            id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
         || request.strip_prefix("SPEAK ").and_then(|s| s.split_once(' ')).is_some_and(|(id, hex)| {
             id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) &&
             (2..=2048).contains(&hex.len()) && hex.len() % 2 == 0 &&
             hex.bytes().all(|b| b.is_ascii_hexdigit())
         })
-        || request.strip_prefix("DIAL ").is_some_and(|number| {
+        || request.strip_prefix("DIAL ").or_else(|| request.strip_prefix("DIALID ")).is_some_and(|number| {
             (7..=32).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit())
         })
 }
@@ -158,7 +160,8 @@ fn serve(path: &Path, program: &OsString, args: &[OsString]) -> io::Result<()> {
             let _ = writeln!(client, "{}", reply.as_deref().unwrap_or("WORKER_LOST"));
             break;
         }
-        if worker.is_none() && request.starts_with("DIAL ") {
+        let dialing = request.starts_with("DIAL ") || request.starts_with("DIALID ");
+        if worker.is_none() && dialing {
             match Worker::start(program, args) {
                 Ok(started) => worker = Some(started),
                 Err(_) => {
@@ -169,12 +172,13 @@ fn serve(path: &Path, program: &OsString, args: &[OsString]) -> io::Result<()> {
         }
         let response = match worker.as_mut() {
             None if request == "TRANSCRIPT" => "EMPTY".to_owned(),
+            None if request.starts_with("TRANSCRIPT ") => "NO_CALL".to_owned(),
             None if request == "CALLID" || request.starts_with("SPEAK ") => "NO_CALL".to_owned(),
             None => "IDLE".to_owned(),
             Some(running) => match running.request(&request, WORKER_TIMEOUT) {
                 Some(response) => {
                     if response == "UNAVAILABLE"
-                        || (response == "ASR_UNAVAILABLE" && request.starts_with("DIAL "))
+                        || (response == "ASR_UNAVAILABLE" && dialing)
                     {
                         worker = None;
                     }
