@@ -8,6 +8,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import time
 from uuid import uuid4
 
 
@@ -45,6 +46,11 @@ class CallSpeech:
 
 
 class LatestFrames(asyncio.Queue):
+    async def put(self, frame):
+        # PySIP awaits put(None) during teardown, after the reader may
+        # already have stopped. Keep the same drop-oldest contract here.
+        self.put_nowait(frame)
+
     def put_nowait(self, frame):
         if self.full():
             self.get_nowait()
@@ -72,14 +78,77 @@ async def monitor_rtp(call, turns):
         turns.feed(frame)
 
 
+class TimedRtpSocket:
+    """Delegate socket I/O; retain only the times of successful datagrams."""
+    def __init__(self, sock):
+        self.sock = sock
+        self.tx = self.rx = None
+
+    def __getattr__(self, name):
+        return getattr(self.sock, name)
+
+    def sendto(self, *args):
+        size = self.sock.sendto(*args)
+        if size:
+            self.tx = time.monotonic()
+        return size
+
+    def recv(self, *args):
+        data = self.sock.recv(*args)
+        if data:
+            self.rx = time.monotonic()
+        return data
+
+    def summary(self):
+        now = time.monotonic()
+        def age(stamp):
+            return 'unseen' if stamp is None else f'{max(0, now - stamp):.3f}s'
+        return f'rtp tx_age={age(self.tx)} rx_age={age(self.rx)}'
+
+
+async def trace_rtp(call, mark):
+    # PySIP has no outgoing packet callback. Wrap only this call's socket
+    # once it exists; never log on the RTP threads or alter socket options.
+    for _ in range(100):
+        rtp = getattr(call, '_rtp_session', None)
+        sock = getattr(rtp, '_RTPClient__rtp_socket', None)
+        if sock is not None:
+            break
+        await asyncio.sleep(.02)
+    else:
+        mark('rtp instrumentation unavailable')
+        return
+    timed = TimedRtpSocket(sock)
+    rtp._RTPClient__rtp_socket = timed
+    try:
+        while True:
+            await asyncio.sleep(10)
+            mark(timed.summary())
+    finally:
+        mark(timed.summary())
+        if getattr(rtp, '_RTPClient__rtp_socket', None) is timed:
+            rtp._RTPClient__rtp_socket = sock
+
+
+def release_after_playback(call, stream):
+    def finished(_future):
+        rtp = getattr(call, '_rtp_session', None)
+        if rtp is not None and rtp.get_audio_stream() is stream:
+            rtp.set_audio_stream(None)
+
+    stream.stream_done_future.add_done_callback(finished)
+
+
 class OutboundWorker:
-    def __init__(self, connector, qwen=None):
+    def __init__(self, connector, qwen=None, trace=lambda event: None):
         self.connector = connector
+        self.trace = trace
         self.qwen = qwen
         self.call = None
         self.call_id = None
         self.task = None
         self.monitor = None
+        self.rtp_trace = None
         self.speech = None
         self.turns = None
         self.state = 'IDLE'
@@ -96,6 +165,13 @@ class OutboundWorker:
         self.call = call
         self.call_id = uuid4().hex
         self.state = 'DIALING'
+        started = time.monotonic()
+
+        def mark(event):
+            self.trace(f'SIP trace +{time.monotonic() - started:.3f}s {event}')
+
+        call._pygdo_trace = mark
+        mark('dial.start')
         if self.qwen:
             from gdo.sip.connector.SIP import SpeechTurn
             self.speech = CallSpeech(self.qwen)
@@ -105,23 +181,30 @@ class OutboundWorker:
             if self.call is not call or self.state in ('ENDED', 'FAILED', 'BUSY'):
                 return
             name = getattr(state, 'name', None)
+            if name in ('DIALING', 'RINGING', 'ANSWERED', 'ENDED', 'FAILED', 'BUSY'):
+                mark('state.' + name)
             if name in ('ENDED', 'FAILED', 'BUSY'):
                 self.state = name
                 self.stop_monitor()
             elif name == 'ANSWERED':
                 self.state = 'ANSWERED'
+                if self.rtp_trace is None:
+                    self.rtp_trace = asyncio.create_task(trace_rtp(call, mark))
                 if self.turns is not None and self.monitor is None:
                     self.monitor = asyncio.create_task(monitor_rtp(call, self.turns))
 
         async def ended(_reason):
+            mark('hangup.callback')
             if self.call is call and self.state not in ('FAILED', 'BUSY'):
                 self.stop_monitor()
                 self.state = 'ENDED'
 
         def finished(task):
             if task.cancelled():
+                mark('call_task.cancelled')
                 return
             error = task.exception()
+            mark('call_task.error' if error else 'call_task.returned')
             if self.call is call and self.state in ('DIALING', 'ANSWERED'):
                 self.stop_monitor()
                 self.state = 'FAILED' if error or self.state == 'DIALING' else 'ENDED'
@@ -133,6 +216,9 @@ class OutboundWorker:
         return 'DIALING'
 
     def stop_monitor(self):
+        if self.rtp_trace is not None:
+            self.rtp_trace.cancel()
+            self.rtp_trace = None
         if self.monitor is not None:
             self.monitor.cancel()
             self.monitor = None
@@ -172,7 +258,8 @@ class OutboundWorker:
                 return 'FAILED'
             if self.call is not call or self.state != 'ANSWERED':
                 return 'NO_CALL'
-            await call.call_handler.play(str(wav))
+            stream = await call.call_handler.play(str(wav))
+            release_after_playback(call, stream)
         return 'QUEUED'
 
     def next_transcript(self, token):
@@ -198,6 +285,7 @@ class OutboundWorker:
 
 
 async def run(secrets, output, qwen_language=None):
+    from gdo.base.Logger import Logger
     from gdo.sip.connector.SIP import SIP
 
     class OutboundConnector(SIP):
@@ -215,7 +303,7 @@ async def run(secrets, output, qwen_language=None):
         except (RuntimeError, ValueError):
             print('ASR_UNAVAILABLE', file=output, flush=True)
             return
-    worker = OutboundWorker(OutboundConnector(), qwen=qwen)
+    worker = OutboundWorker(OutboundConnector(), qwen=qwen, trace=Logger.debug)
     while request := await asyncio.to_thread(sys.stdin.readline, 2112):
         request = request.rstrip('\n')
         try:
@@ -234,8 +322,10 @@ async def run(secrets, output, qwen_language=None):
             elif request.startswith('TRANSCRIPT '):
                 response = worker.next_transcript(request[11:])
             elif request == 'HANGUP':
+                worker.trace('SIP trace control.HANGUP')
                 response = await worker.hangup()
             elif request == 'STOP':
+                worker.trace('SIP trace control.STOP')
                 response = await worker.stop()
             elif request.startswith(('DIAL ', 'DIALID ')):
                 number = request.partition(' ')[2]
@@ -252,6 +342,7 @@ async def run(secrets, output, qwen_language=None):
         print(response, file=output, flush=True)
         if request == 'STOP' or response == 'UNAVAILABLE':
             return
+    worker.trace('SIP trace control.eof')
     await worker.stop()
 
 

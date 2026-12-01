@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock
 
 from gdo.audio.qwen_socket import QwenSocketBackend
-from gdo.sip.daemon.worker import OutboundWorker
+from gdo.sip.daemon.worker import LatestFrames, OutboundWorker, TimedRtpSocket, release_after_playback
 
 
 class FakeCall:
@@ -37,6 +37,69 @@ class FakeCall:
 
 
 class SipDaemonQwenTest(unittest.IsolatedAsyncioTestCase):
+    async def test_pysip_sender_resumes_silence_only_after_current_stream_finishes(self):
+        from queue import Queue
+        from unittest.mock import patch
+        from PySIP.rtp_handler import RTPClient, CodecInfo
+
+        stream = SimpleNamespace(input_q=Queue(), stream_done_future=asyncio.get_running_loop().create_future())
+        rtp = object.__new__(RTPClient)
+        sock = Mock()
+        sock.fileno.return_value = 1
+        rtp._RTPClient__rtp_socket = sock
+        rtp._RTPClient__encoder = Mock(encode=lambda pcm: b'x' * 160)
+        rtp._RTPClient__timestamp = rtp._RTPClient__sequence_number = rtp.ssrc = 1
+        rtp.dst_ip, rtp.dst_port, rtp.selected_codec = '127.0.0.1', 1234, CodecInfo.PCMA
+        rtp.is_running = asyncio.Event()
+        rtp._audio_stream = stream
+        stream.stream_done = Mock()
+        call = SimpleNamespace(_rtp_session=rtp)
+
+        def one_tick():
+            rtp.is_running.set()
+            with patch('PySIP.rtp_handler.time.sleep', side_effect=lambda _: rtp.is_running.clear()):
+                rtp.send(asyncio.get_running_loop())
+
+        release_after_playback(call, stream)
+        one_tick()
+        sock.sendto.assert_not_called()
+        stream.stream_done_future.set_result(None)
+        await asyncio.sleep(0)
+        one_tick()
+        sock.sendto.assert_called_once()
+
+        old = SimpleNamespace(stream_done_future=asyncio.get_running_loop().create_future())
+        rtp._audio_stream = stream
+        release_after_playback(call, old)
+        old.stream_done_future.set_result(None)
+        await asyncio.sleep(0)
+        self.assertIs(rtp.get_audio_stream(), stream)
+
+    async def test_full_queue_accepts_shutdown_after_reader_has_left(self):
+        frames = LatestFrames(maxsize=1)
+        frames.put_nowait(b'last frame')
+        await asyncio.wait_for(frames.put(None), .5)
+        self.assertIsNone(frames.get_nowait())
+        frames.task_done()
+        await asyncio.wait_for(frames.join(), .5)
+
+    def test_packet_timing_records_success_not_attempts(self):
+        sock = Mock()
+        timed = TimedRtpSocket(sock)
+        self.assertEqual(timed.summary(), 'rtp tx_age=unseen rx_age=unseen')
+        sock.sendto.side_effect = OSError()
+        with self.assertRaises(OSError):
+            timed.sendto(b'private', ('localhost', 1234))
+        self.assertIsNone(timed.tx)
+        sock.sendto.side_effect = None
+        sock.sendto.return_value = 7
+        self.assertEqual(timed.sendto(b'private', ('localhost', 1234)), 7)
+        self.assertIsNotNone(timed.tx)
+        self.assertIsNone(timed.rx)
+        sock.recv.return_value = b'private'
+        self.assertEqual(timed.recv(4096), b'private')
+        self.assertRegex(timed.summary(), r'^rtp tx_age=[\d.]+s rx_age=[\d.]+s$')
+
     async def test_terminal_state_without_hangup_callback(self):
         for final in ('ENDED', 'FAILED', 'BUSY'):
             with self.subTest(final=final):

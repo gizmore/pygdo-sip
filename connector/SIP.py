@@ -171,6 +171,14 @@ def patch_pysip_register_duration() -> None:
         await original_error_handler(call, message)
 
     async def call_message_handler(call, message):
+        trace = getattr(call, '_pygdo_trace', None)
+        if (trace and message.call_id == call.call_id and message.method == 'BYE'):
+            # CSeq also says BYE on a response: distinguish it from a new
+            # inbound request without writing the first line or headers.
+            if str(message.data).startswith('BYE '):
+                trace('wire.rx.bye_request')
+            elif str(message.data).startswith('SIP/2.0 '):
+                trace('wire.rx.bye_response')
         """Record an INVITE result code without retaining SIP payloads."""
         if str(getattr(message, 'method', '')).upper() == 'INVITE':
             status = getattr(message, 'status', None)
