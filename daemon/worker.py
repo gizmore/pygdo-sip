@@ -3,11 +3,12 @@
 import argparse
 import asyncio
 from collections import deque
+import json
 import os
 from pathlib import Path
+import queue
 import struct
 import sys
-import tempfile
 import time
 from uuid import uuid4
 
@@ -139,6 +140,55 @@ def release_after_playback(call, stream):
     stream.stream_done_future.add_done_callback(finished)
 
 
+class PiperStream:
+    """Single-consumer PySIP stream; PCM frames are 20 ms at 8 kHz."""
+    def __init__(self):
+        self.stream_id = uuid4().hex
+        self.input_q = queue.Queue()
+        self.stream_done_future = asyncio.get_running_loop().create_future()
+
+    def stream_done(self):
+        if not self.stream_done_future.done():
+            self.stream_done_future.set_result(None)
+
+    async def wait_finished(self):
+        await self.stream_done_future
+
+
+async def queue_piper_pcm(reader, rate, call, current):
+    import audioop
+    stream = PiperStream()
+    attached = False
+    state = None
+    tail = b''
+    pending = bytearray()
+    try:
+        while chunk := await reader.read(4096):
+            if not current():
+                return 'NO_CALL'
+            raw = tail + chunk
+            even = len(raw) & ~1
+            tail = raw[even:]
+            pcm, state = audioop.ratecv(raw[:even], 2, 1, rate, 8000, state)
+            pending.extend(pcm)
+            while len(pending) >= 320:
+                stream.input_q.put_nowait(bytes(pending[:320]))
+                del pending[:320]
+            if not attached and not stream.input_q.empty():
+                release_after_playback(call, stream)
+                await call.call_handler.audio_queue.put(('audio', stream))
+                attached = True
+        if not current():
+            return 'NO_CALL'
+        if tail or not attached:
+            return 'FAILED'
+        if pending:
+            stream.input_q.put_nowait(bytes(pending).ljust(320, b'\0'))
+        return 'QUEUED'
+    finally:
+        stream.input_q.put_nowait(None)
+
+
 class OutboundWorker:
     def __init__(self, connector, qwen=None, trace=lambda event: None):
         self.connector = connector
@@ -239,28 +289,29 @@ class OutboundWorker:
             return 'FAILED'
         if not text.strip() or not text.isprintable():
             return 'FAILED'
-        with tempfile.TemporaryDirectory(prefix='sip-voice-') as directory:
-            wav = Path(directory) / 'reply.wav'
-            binary = os.environ.get('MIRA_SIP_PIPER') or str(Path.home() / 'data/piper-venv/bin/piper')
-            model = os.environ.get('MIRA_SIP_PIPER_MODEL') or str(
-                Path.home() / 'data/piper-voices/de_DE-kerstin-medium.onnx')
-            proc = await asyncio.create_subprocess_exec(
-                binary, '--model', model, '--output-file', wav,
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL)
-            try:
-                await asyncio.wait_for(proc.communicate(text.encode() + b'\n'), 8)
-            finally:
-                if proc.returncode is None:
-                    proc.kill()
-                    await proc.wait()
-            if proc.returncode:
-                return 'FAILED'
-            if self.call is not call or self.state != 'ANSWERED':
-                return 'NO_CALL'
-            stream = await call.call_handler.play(str(wav))
-            release_after_playback(call, stream)
-        return 'QUEUED'
+        binary = os.environ.get('MIRA_SIP_PIPER') or str(Path.home() / 'data/piper-venv/bin/piper')
+        model = os.environ.get('MIRA_SIP_PIPER_MODEL') or str(
+            Path.home() / 'data/piper-voices/de_DE-kerstin-medium.onnx')
+        rate = json.loads(Path(model + '.json').read_text())['audio']['sample_rate']
+        proc = await asyncio.create_subprocess_exec(
+            binary, '--model', model, '--output-raw', stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            async with asyncio.timeout(8):
+                proc.stdin.write(text.encode() + b'\n')
+                proc.stdin.close()
+                result = await queue_piper_pcm(proc.stdout, rate, call,
+                    lambda: self.call is call and self.state == 'ANSWERED')
+                if result != 'QUEUED':
+                    return result
+                return result if await proc.wait() == 0 else 'FAILED'
+        except TimeoutError:
+            return 'FAILED'
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.stdout.read()
+                await proc.wait()
 
     def next_transcript(self, token):
         if self.state != 'ANSWERED' or token != self.call_id:
