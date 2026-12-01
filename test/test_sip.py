@@ -4,13 +4,17 @@ import struct
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+
+from gdo.sip.method.call_phone import call_phone
 
 from gdo.sip import module_sip
 from gdo.sip.connector.SIP import SIP, SIPCall, SpeechTurn, chatstream, chatstream_begin, is_private_sip_registrar, load_secrets, phone_dialstring, phone_username
 from gdo.sip.GDT_Phone import GDT_Phone
 from gdo.base.Logger import Logger
 
+from gdo.base.Application import Application
+from gdo.base.Render import Mode
 
 class SIPTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -251,7 +255,7 @@ class SIPTest(unittest.IsolatedAsyncioTestCase):
              patch('gdo.sip.connector.SIP.chat_show_context', return_value=event + ' --show-host=unknown'):
             await connector.emit(session, event)
 
-        send.assert_called_once_with(event + ' --show-host=unknown')
+        send.assert_called_once_with(event + ' --show-host=unknown', interrupt=False)
 
     async def test_response_is_spoken_only_on_its_active_call_channel(self):
         spoken = []
@@ -274,6 +278,23 @@ class SIPTest(unittest.IsolatedAsyncioTestCase):
         await connector.gdo_send_to_channel(message)
 
         self.assertEqual(['Die Antwort.'], spoken)
+
+    async def test_direct_dial_normalizes_number_and_reports_connector_result(self):
+        dial = AsyncMock()
+        connector = SimpleNamespace(gdo_call_phone=dial)
+        server = SimpleNamespace(get_connector=lambda: connector)
+        with patch.object(Application, 'get_mode', return_value=Mode.render_txt), \
+             patch.object(SIP, 'get_server', return_value=server), \
+             patch.object(call_phone, 'reply') as reply, patch.object(call_phone, 'err') as err:
+            method = call_phone().input('phone', '+49 151 123 45678')
+            self.assertIs(await method.gdo_execute(), reply.return_value)
+            reply.assert_called_once_with('msg_sip_direct_call_started')
+            dial.assert_awaited_once_with('004915112345678')
+
+            dial.side_effect = RuntimeError('disconnected')
+            self.assertIs(await method.gdo_execute(), err.return_value)
+            err.assert_called_once_with('err_sip_call_unavailable')
+
 
 
 if __name__ == '__main__':

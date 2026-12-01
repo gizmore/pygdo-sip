@@ -410,7 +410,7 @@ def chatstream(channel_id: int, text: str) -> str:
 class SpeechTurn:
     def __init__(self, emit, threshold: int = 120, silence_frames: int = 12,
                  min_frames: int = 8, noise_margin: int = 100,
-                 max_frames: int = 100):
+                 max_frames: int = 100, max_pending: int | None = None):
         self.emit = emit
         self.threshold = threshold
         self.noise_margin = noise_margin
@@ -418,6 +418,7 @@ class SpeechTurn:
         self.silence_frames = silence_frames
         self.min_frames = min_frames
         self.max_frames = max_frames
+        self.max_pending = max_pending
         self.frames: list[bytes] = []
         self.silence = 0
         self.tasks: set[asyncio.Task] = set()
@@ -464,6 +465,8 @@ class SpeechTurn:
             return
         frames, self.frames = b''.join(self.frames), []
         self.silence = 0
+        if self.max_pending is not None and len(self.tasks) >= self.max_pending:
+            return
         task = asyncio.create_task(self.emit(frames))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
@@ -754,7 +757,7 @@ class SIP(Connector):
         Mira bridge preserves the complete event envelope, including call and
         sequence metadata, and routes it directly to the agent terminal.
         """
-        await asyncio.to_thread(send_to_mira, chat_show_context(event))
+        await asyncio.to_thread(send_to_mira, chat_show_context(event), interrupt=False)
 
     async def gdo_send_to_channel(self, msg: Message):
         channel = msg._env_channel
