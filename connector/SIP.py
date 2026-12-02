@@ -124,6 +124,30 @@ def patch_pysip_register_duration() -> None:
     original_error_handler = SipCall.error_handler
     original_call_message_handler = SipCall.message_handler
     original_setup_local_session = SipCall.setup_local_session
+    original_ok_generator = SipCall.ok_generator
+
+    def ok_generator(call, message, include_sdp=False):
+        if (not include_sdp or str(getattr(message, 'method', '')).upper() != 'INVITE'
+                or not getattr(call.sip_core, '_pygdo_speedport_register', False)):
+            return original_ok_generator(call, message, include_sdp)
+        # PySIP's default answer generates a fresh SDP (including a fresh
+        # random port). RTP actually binds the SDP from setup_local_session.
+        body = call._pygdo_local_sdp
+        ip = call.dialogue.local_session_info.ip_address
+        signal_port = call.sip_core.get_extra_info('sockname')[1]
+        return (
+            'SIP/2.0 200 OK\r\n'
+            f'Via: {message.get_header("Via")}\r\n'
+            f'From: {message.get_header("From")}\r\n'
+            f'To: {message.get_header("To")};tag={call.dialogue.local_tag}\r\n'
+            f'Call-ID: {message.call_id}\r\n'
+            f'CSeq: {message.cseq} INVITE\r\n'
+            f'Contact: <sip:{call.username}@{ip}:{signal_port};transport={call.CTS.lower()}>\r\n'
+            f'Allow: {", ".join(SIPCompatibleMethods)}\r\n'
+            'Content-Type: application/sdp\r\n'
+            f'Content-Length: {len(body.encode("utf-8"))}\r\n\r\n'
+            f'{body}'
+        )
 
     def construct_invite_message(call, ip, port, cseq, auth_header=None, received_message=None):
         if not getattr(call.sip_core, '_pygdo_speedport_register', False):
@@ -213,6 +237,7 @@ def patch_pysip_register_duration() -> None:
             'a=sendrecv\r\n'
             f'a=ssrc:{ssrc} cname=pygdo-sip\r\n'
         )
+        call._pygdo_local_sdp = sdp
         call.dialogue._local_session_info = SipMessage.parse_sdp(SipMessage.sdp_to_dict(sdp))
 
     SipClient.build_register_message = build_register_message
@@ -222,6 +247,7 @@ def patch_pysip_register_duration() -> None:
     SipCall.error_handler = error_handler
     SipCall.message_handler = call_message_handler
     SipCall.setup_local_session = setup_local_session
+    SipCall.ok_generator = ok_generator
     SipMessage.parse = parse
     SipClient._pygdo_register_duration = True
 

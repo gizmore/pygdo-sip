@@ -46,6 +46,9 @@ fn unix_socket_recovers_after_a_worker_exit_without_redialing() {
                   case "$cmd" in
                     'DIAL 0000000') exit 1 ;;
                     'DIAL 0000001') echo DIALING ;;
+                    'LISTEN') echo LISTENING ;;
+                    'INCOMING') echo 'CALL 0123456789abcdef0123456789abcdef' ;;
+                    'ACCEPT 0123456789abcdef0123456789abcdef') echo OK ;;
                     'STATUS') echo ANSWERED ;;
                     'TRANSCRIPT') echo 'TEXT 48616c6c6f204d697261' ;;
                     'HANGUP') echo ENDED ;;
@@ -67,6 +70,10 @@ fn unix_socket_recovers_after_a_worker_exit_without_redialing() {
     assert_eq!(request(&socket, "TRANSCRIPT"), "EMPTY");
     assert_eq!(request(&socket, "DIAL 0000000"), "WORKER_LOST");
     assert_eq!(request(&socket, "STATUS"), "IDLE");
+    assert_eq!(request(&socket, "INCOMING"), "NO_CALL");
+    assert_eq!(request(&socket, "LISTEN"), "LISTENING");
+    assert_eq!(request(&socket, "INCOMING"), "CALL 0123456789abcdef0123456789abcdef");
+    assert_eq!(request(&socket, "ACCEPT 0123456789abcdef0123456789abcdef"), "OK");
     assert_eq!(request(&socket, "DIAL 0000001"), "DIALING");
     assert_eq!(request(&socket, "STATUS"), "ANSWERED");
     assert_eq!(request(&socket, "TRANSCRIPT"), "Hallo Mira");

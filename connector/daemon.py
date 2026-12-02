@@ -7,6 +7,7 @@ import stat
 import sys
 
 from gdo.base.Logger import Logger
+from gdo.core.GDT_UserType import GDT_UserType
 from gdo.sip.connector.SIP import SIP as Transport, SIPCall, chatstream_begin
 
 
@@ -16,6 +17,7 @@ class SIP(Transport):
         self.socket = Path(os.environ.get('MIRA_SIP_SOCKET') or
                            Path.home() / '.local/run/mira-sip/sip.sock')
         self.child = None
+        self.incoming_task = None
 
     async def request(self, command, timeout):
         async with asyncio.timeout(timeout):
@@ -85,7 +87,9 @@ class SIP(Transport):
                             if self.child.returncode is not None:
                                 raise RuntimeError('daemon exited before startup')
                             await asyncio.sleep(.025)
-            self._connected = state in {'IDLE', 'DIALING', 'ANSWERED', 'ENDED', 'FAILED'}
+            self._connected = state in {'IDLE', 'DIALING', 'RINGING', 'ANSWERED', 'ENDED', 'FAILED', 'BUSY'}
+            if self._connected and (self.incoming_task is None or self.incoming_task.done()):
+                self.incoming_task = asyncio.create_task(self.listen_incoming())
         except (OSError, RuntimeError, UnicodeError) as error:
             self._connected = False
             Logger.warning(f'SIP daemon unavailable: {type(error).__name__}.')
@@ -95,9 +99,44 @@ class SIP(Transport):
         # Leave the independently running daemon and any active call alone.
         self._connected = False
         watchers = [s.task for s in self._calls.values() if s.task]
+        if self.incoming_task:
+            watchers.append(self.incoming_task)
+            self.incoming_task = None
         for task in watchers:
             task.cancel()
         await asyncio.gather(*watchers, return_exceptions=True)
+
+    async def listen_incoming(self):
+        try:
+            if await self.request('LISTEN', 15) != 'LISTENING':
+                Logger.warning('SIP helper did not confirm inbound registration.')
+                return
+            while self._connected:
+                reply = await self.request('INCOMING', 15)
+                if match := re.fullmatch(r'CALL ([a-f0-9]{32})', reply):
+                    if not any(s.call_id == match[1] for s in self._calls.values()):
+                        await self.attach_incoming(match[1])
+                elif reply != 'NO_CALL':
+                    raise RuntimeError('Unexpected incoming call reply.')
+                await asyncio.sleep(.5)
+        except (OSError, ValueError, RuntimeError) as error:
+            Logger.warning(f'SIP incoming listener stopped: {type(error).__name__}.')
+
+    async def attach_incoming(self, token):
+        # Caller ID is not authentication. Give the call its own guest identity.
+        username = 'ghost-' + token
+        user = await self._server.get_or_create_user(username, 'SIP caller', GDT_UserType.GHOST)
+        channel = self._server.get_or_create_channel('call-' + token, 'Incoming SIP call', user)
+        await self._server.on_user_joined(user, channel)
+        await channel.on_user_joined(user)
+        session = SIPCall(None, user, channel, call_id=token)
+        self._calls[channel.get_id()] = session
+        try:
+            if await self.request('ACCEPT ' + token, 15) == 'OK':
+                session.task = asyncio.create_task(self.watch_call(session))
+        finally:
+            if session.task is None:
+                await self.gdo_call_hanged_up(session)
 
     async def gdo_call_number(self, number, user):
         if not self._connected:
@@ -130,7 +169,7 @@ class SIP(Transport):
                     if identity == 'CALL ' + session.call_id:
                         session.chat_started = True
                         await self.emit(session, chatstream_begin(session.channel.get_id()))
-                    elif identity != 'NO_CALL' or state != 'DIALING':
+                    elif identity != 'NO_CALL' or state not in ('DIALING', 'RINGING'):
                         break
                 if session.chat_started and await self.forward_transcript(session) == 'NO_CALL':
                     break

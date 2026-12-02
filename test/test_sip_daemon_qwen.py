@@ -37,6 +37,53 @@ class FakeCall:
 
 
 class SipDaemonQwenTest(unittest.IsolatedAsyncioTestCase):
+    async def test_dog_sets_up_private_call_channel_before_accepting(self):
+        from gdo.sip.connector.daemon import SIP
+        sip = SIP()
+        token = 'a' * 32
+        channel = Mock(on_user_joined=AsyncMock(), get_id=Mock(return_value='27'))
+        sip._server = Mock(get_or_create_user=AsyncMock(), on_user_joined=AsyncMock(),
+                           get_or_create_channel=Mock(return_value=channel))
+        sip.watch_call = AsyncMock()
+
+        async def accept(command, _timeout):
+            self.assertEqual('ACCEPT ' + token, command)
+            channel.on_user_joined.assert_awaited_once()
+            self.assertEqual(token, sip._calls['27'].call_id)
+            return 'OK'
+
+        sip.request = accept
+        await sip.attach_incoming(token)
+        await sip._calls['27'].task
+        sip.watch_call.assert_awaited_once_with(sip._calls['27'])
+
+    async def test_incoming_call_waits_for_matching_accept_and_blocks_other_calls(self):
+        worker = OutboundWorker(Mock())
+        call = FakeCall()
+        call.accept = AsyncMock()
+        other = Mock(busy=AsyncMock())
+        await worker.incoming(call)
+        token = worker.call_id
+        self.assertEqual('RINGING', worker.state)
+        self.assertEqual('NO_CALL', worker.next_transcript(token))
+        self.assertEqual('NO_CALL', await worker.accept('0' * 32))
+        call.accept.assert_not_awaited()
+        self.assertEqual('BUSY', await worker.dial('0123456789'))
+        await worker.incoming(other)
+        other.busy.assert_awaited_once()
+        self.assertEqual('OK', await worker.accept(token))
+        call.accept.assert_awaited_once()
+        await call.state_changed(SimpleNamespace(name='ANSWERED'))
+        self.assertEqual('ANSWERED', worker.state)
+        self.assertEqual('EMPTY', worker.next_transcript(token))
+        await call.ended('test')
+        self.assertEqual('NO_CALL', worker.next_transcript(token))
+        next_call = FakeCall()
+        next_call.accept = AsyncMock()
+        await worker.incoming(next_call)
+        self.assertEqual('NO_CALL', await worker.accept(token))
+        next_call.accept.assert_not_awaited()
+
     async def test_pysip_sender_resumes_silence_only_after_current_stream_finishes(self):
         from queue import Queue
         from unittest.mock import patch

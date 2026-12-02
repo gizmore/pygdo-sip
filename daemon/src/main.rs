@@ -34,8 +34,8 @@ fn bounded_line(reader: &mut impl Read, max: usize) -> io::Result<String> {
 }
 
 fn valid_request(request: &str) -> bool {
-    matches!(request, "STATUS" | "TRANSCRIPT" | "HANGUP" | "STOP" | "CALLID")
-        || request.strip_prefix("TRANSCRIPT ").is_some_and(|id|
+    matches!(request, "STATUS" | "TRANSCRIPT" | "HANGUP" | "STOP" | "CALLID" | "LISTEN" | "INCOMING")
+        || request.strip_prefix("TRANSCRIPT ").or_else(|| request.strip_prefix("ACCEPT ")).is_some_and(|id|
             id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
         || request.strip_prefix("SPEAK ").and_then(|s| s.split_once(' ')).is_some_and(|(id, hex)| {
             id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) &&
@@ -86,6 +86,8 @@ impl Worker {
             reply.as_str(),
             "IDLE"
                 | "DIALING"
+                | "RINGING"
+                | "LISTENING"
                 | "ANSWERED"
                 | "ENDED"
                 | "BUSY"
@@ -161,7 +163,7 @@ fn serve(path: &Path, program: &OsString, args: &[OsString]) -> io::Result<()> {
             break;
         }
         let dialing = request.starts_with("DIAL ") || request.starts_with("DIALID ");
-        if worker.is_none() && dialing {
+        if worker.is_none() && (dialing || request == "LISTEN") {
             match Worker::start(program, args) {
                 Ok(started) => worker = Some(started),
                 Err(_) => {
@@ -173,7 +175,8 @@ fn serve(path: &Path, program: &OsString, args: &[OsString]) -> io::Result<()> {
         let response = match worker.as_mut() {
             None if request == "TRANSCRIPT" => "EMPTY".to_owned(),
             None if request.starts_with("TRANSCRIPT ") => "NO_CALL".to_owned(),
-            None if request == "CALLID" || request.starts_with("SPEAK ") => "NO_CALL".to_owned(),
+            None if matches!(request.as_str(), "CALLID" | "INCOMING")
+                || request.starts_with("SPEAK ") || request.starts_with("ACCEPT ") => "NO_CALL".to_owned(),
             None => "IDLE".to_owned(),
             Some(running) => match running.request(&request, WORKER_TIMEOUT) {
                 Some(response) => {

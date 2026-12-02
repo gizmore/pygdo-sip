@@ -17,6 +17,39 @@ from gdo.base.Application import Application
 from gdo.base.Render import Mode
 
 class SIPTest(unittest.IsolatedAsyncioTestCase):
+    def test_speedport_incoming_answer_advertises_the_rtp_bind_endpoint(self):
+        from PySIP.sip_call import SipCall
+        from PySIP.sip_core import SipMessage
+        from gdo.sip.connector.SIP import patch_pysip_register_duration
+
+        class Dialogue:
+            local_tag = 'callee-tag'
+
+            @property
+            def local_session_info(self):
+                return self._local_session_info
+
+        patch_pysip_register_duration()
+        core = SimpleNamespace(_pygdo_speedport_register=True, get_local_ip=lambda: '192.168.2.9',
+                               get_extra_info=lambda _key: ('192.168.2.9', 5072))
+        call = SimpleNamespace(sip_core=core, dialogue=Dialogue(), username='callee', CTS='UDP')
+        request = SimpleNamespace(method='INVITE', call_id='test-call', cseq=4,
+                                  get_header={'Via': 'SIP/2.0/UDP router;branch=z9hG4bKtest',
+                                              'From': '<sip:caller@router>;tag=caller-tag',
+                                              'To': '<sip:callee@router>'}.__getitem__)
+        with patch('gdo.sip.connector.SIP.random.randrange', return_value=14002) as choose_port:
+            SipCall.setup_local_session(call)
+            answer = SipCall.ok_generator(call, request, include_sdp=True)
+        choose_port.assert_called_once()
+        head, body = answer.split('\r\n\r\n', 1)
+        advertised = SipMessage.parse_sdp(SipMessage.sdp_to_dict(body))
+        bound = call.dialogue.local_session_info
+        self.assertEqual((bound.ip_address, bound.port), (advertised.ip_address, advertised.port))
+        self.assertEqual(14002, int(advertised.port))
+        self.assertIn('a=rtpmap:8 PCMA/8000', body)
+        self.assertIn(f'Content-Length: {len(body.encode())}', head)
+        self.assertIn('Contact: <sip:callee@192.168.2.9:5072;transport=udp>', head)
+
     def setUp(self):
         self.log_dir = tempfile.TemporaryDirectory()
         Logger.init(f'{self.log_dir.name}/')

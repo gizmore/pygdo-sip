@@ -1,4 +1,4 @@
-"""Isolated outbound PySIP transport; no events are sent to Dog or Codex."""
+"""Isolated PySIP transport controlled through the local SIP daemon."""
 
 import argparse
 import asyncio
@@ -204,25 +204,50 @@ class OutboundWorker:
         self.turns = None
         self.state = 'IDLE'
 
+    def active(self):
+        return self.state in ('DIALING', 'RINGING', 'ANSWERED') or bool(self.task and not self.task.done())
+
+    async def listen(self):
+        if self.connector.is_connected() or await self.connector.gdo_connect():
+            return 'LISTENING'
+        return 'UNAVAILABLE'
+
+    async def incoming(self, call):
+        if self.active():
+            await call.busy()
+            return
+        self.bind_call(call, incoming=True)
+
+    async def accept(self, token):
+        if self.state != 'RINGING' or token != self.call_id:
+            return 'NO_CALL'
+        await self.call.accept()
+        return 'OK'
+
     async def dial(self, number):
-        if self.task and not self.task.done():
+        if self.active():
             return 'BUSY'
-        if not self.connector.is_connected():
-            if not await self.connector.gdo_connect():
-                # Registration may have left an internal PySIP task behind.
-                # The protocol loop exits after replying, discarding it.
-                return 'UNAVAILABLE'
+        if await self.listen() != 'LISTENING':
+            return 'UNAVAILABLE'
+        if self.active():  # An INVITE may have arrived during registration.
+            return 'BUSY'
         call = self.connector._account.make_call(number)
+        self.bind_call(call, incoming=False)
+        return 'DIALING'
+
+    def bind_call(self, call, *, incoming):
         self.call = call
         self.call_id = uuid4().hex
-        self.state = 'DIALING'
+        self.state = 'RINGING' if incoming else 'DIALING'
+        self.task = None
+        self.speech = None
         started = time.monotonic()
 
         def mark(event):
             self.trace(f'SIP trace +{time.monotonic() - started:.3f}s {event}')
 
         call._pygdo_trace = mark
-        mark('dial.start')
+        mark('incoming.ring' if incoming else 'dial.start')
         if self.qwen:
             from gdo.sip.connector.SIP import SpeechTurn
             self.speech = CallSpeech(self.qwen)
@@ -262,9 +287,9 @@ class OutboundWorker:
 
         call.on_call_state_changed(state_changed)
         call.on_call_hanged_up(ended)
-        self.task = asyncio.create_task(call.start())
-        self.task.add_done_callback(finished)
-        return 'DIALING'
+        if not incoming:
+            self.task = asyncio.create_task(call.start())
+            self.task.add_done_callback(finished)
 
     def stop_monitor(self):
         if self.rtp_trace is not None:
@@ -320,12 +345,16 @@ class OutboundWorker:
         return self.speech.next() if self.speech else 'EMPTY'
 
     async def hangup(self):
-        if not self.task or self.task.done():
+        if not self.active():
             return self.state
-        await self.call.stop()
+        if self.state == 'RINGING':
+            await self.call.reject()
+        else:
+            await self.call.stop()
         self.stop_monitor()
-        self.task.cancel()
-        await asyncio.gather(self.task, return_exceptions=True)
+        if self.task and not self.task.done():
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
         self.state = 'ENDED'
         return self.state
 
@@ -340,12 +369,12 @@ async def run(secrets, output, qwen_language=None):
     from gdo.base.Logger import Logger
     from gdo.sip.connector.SIP import SIP
 
-    class OutboundConnector(SIP):
+    class WorkerConnector(SIP):
         def secrets_path(self):
             return secrets
 
         async def gdo_incoming_call(self, call):
-            await call.reject()
+            await worker.incoming(call)
 
     qwen = None
     if qwen_language:
@@ -355,12 +384,18 @@ async def run(secrets, output, qwen_language=None):
         except (RuntimeError, ValueError):
             print('ASR_UNAVAILABLE', file=output, flush=True)
             return
-    worker = OutboundWorker(OutboundConnector(), qwen=qwen, trace=Logger.debug)
+    worker = OutboundWorker(WorkerConnector(), qwen=qwen, trace=Logger.debug)
     while request := await asyncio.to_thread(sys.stdin.readline, 2112):
         request = request.rstrip('\n')
         try:
             if request == 'STATUS':
                 response = worker.state
+            elif request == 'LISTEN':
+                response = await worker.listen()
+            elif request == 'INCOMING':
+                response = ('CALL ' + worker.call_id) if worker.state == 'RINGING' else 'NO_CALL'
+            elif request.startswith('ACCEPT '):
+                response = await worker.accept(request[7:])
             elif request == 'CALLID':
                 response = ('CALL ' + worker.call_id) if worker.state == 'ANSWERED' else 'NO_CALL'
             elif request.startswith('SPEAK '):

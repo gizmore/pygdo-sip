@@ -34,18 +34,20 @@ which uses whisper to decode speech2text.
 Build the release binary once (see below). When Dog connects an enabled SIP
 server it asynchronously checks `~/.local/run/mira-sip/sip.sock` and starts
 the helper only if the socket is missing. Override with `MIRA_SIP_SOCKET`
-in a private, owned 0700 directory. Dog's other server loops do not wait
-for SIP. Startup only requests status; it never registers, dials or loads
-Qwen. Explicit calls use the helper; it attaches to shared Qwen if present.
-Disconnecting or restarting Dog leaves the helper running for reuse.
-Daemon mode currently supports outbound calls only, not the legacy incoming
-or Dog channel/audio bridge. Set `MIRA_SIP_LEGACY=1` to retain that connector
-instead; stop the daemon before using the same account there.
+in a private, owned 0700 directory. An enabled SIP connector requests
+registration in the background so it can receive calls. It does not dial.
+Dog attaches an incoming call to a private per-call channel as a guest,
+then asks the helper to answer that exact call. With Dog disconnected, a
+new call is not answered. The helper attaches to shared Qwen if present
+when the worker starts. Disconnecting or restarting Dog leaves the
+helper running for reuse. After upgrading the SIP protocol, rebuild the
+helper and restart both the helper and Dog. Set `MIRA_SIP_LEGACY=1` to retain
+the old connector instead; stop the daemon before using the same account there.
 
 `daemon/` is a separately launched Linux process. It owns a private Unix
 socket and supervises a PySIP child so registration and call signalling run
 outside Dog and Codex. The child reuses the existing Speedport compatibility
-code, rejects inbound calls, and doesn't invoke the agent bridge. For a spoken
+code and leaves call routing to Dog. For a spoken
 reply, capture the answered call's token with `CALLID` and send
 `SPEAK <that-token> <hex-encoded UTF-8 text>` to the private socket. This
 uses local German Piper speech with Dog's configured German voice; standalone
@@ -68,7 +70,9 @@ PYTHONPATH="$PWD" "$sipd" serve "$sip_dir/sip.sock" "$(command -v python3)" \
 
 In another terminal, pass the printed path to
 `mira-sipd request /path/to/sip.sock STATUS`. Startup and `STATUS` do not
-register or call. Do not use the same SIP registration as a running Dog.
+register or call. `LISTEN` explicitly starts registration; `INCOMING` polls
+for an offered call and `ACCEPT <token>` answers it. Do not use the same SIP
+registration as a running Dog.
 Only for an agreed call test, send `DIAL <7–32 digits>` as one argument
 (use `00`, not `+`, for international dialing here). `DIALING` acknowledges
 the request, not the answer. Poll `STATUS`, then use `HANGUP` and `STOP`.
