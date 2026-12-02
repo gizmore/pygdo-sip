@@ -9,6 +9,7 @@ from pathlib import Path
 import queue
 import struct
 import sys
+import tempfile
 import time
 from uuid import uuid4
 
