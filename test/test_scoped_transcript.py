@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 import asyncio
 
 from gdo.sip.connector.daemon import SIP
@@ -8,6 +8,25 @@ from gdo.sip.daemon.worker import OutboundWorker, CallSpeech
 
 
 class ScopedTranscriptTest(IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.debug = self.enterContext(patch('gdo.sip.connector.daemon.Logger.debug'))
+
+    async def test_partial_and_hangup_events_do_not_invite_a_reply(self):
+        sip = SIP()
+        token = 'e' * 32
+        session = SimpleNamespace(call_id=token, channel=SimpleNamespace(get_id=lambda: 17),
+                                  transcript_sequence=0)
+        sip.request = AsyncMock(side_effect=['PART 48616c6c6f', 'TURN', 'TAIL 427965'])
+        sip.emit = AsyncMock()
+        for _ in range(3):
+            self.assertEqual('FORWARDED', await sip.forward_transcript(session))
+        header = f'$chatstream 17 --lang=de --call={token}'
+        self.assertEqual([
+            header + ' --seq=0 --status=partial --reply=0\nHallo',
+            header + ' --seq=1 --status=final --reply-style=sentences\n',
+            header + ' --seq=2 --status=ended --reply=0\nBye',
+        ], [entry.args[1] for entry in sip.emit.await_args_list])
+
     async def test_answer_starts_bridge_and_reply_targets_original_call(self):
         sip = SIP()
         token = 'c' * 32
@@ -47,6 +66,10 @@ class ScopedTranscriptTest(IsolatedAsyncioTestCase):
         self.assertEqual(sip.emit.await_count, 2)
         self.assertEqual(history[:5], ['DIALID 0000000', 'STATUS', 'CALLID', 'STATUS', 'CALLID'])
         self.assertIn(f'SPEAK {token} 4869', history)
+        markers = [entry.args[0] for entry in self.debug.call_args_list]
+        self.assertEqual(len(markers), 2)
+        self.assertRegex(markers[0], r'^SIP latency transcript\.forward channel=17 seq=0 mono=\d+\.\d+$')
+        self.assertRegex(markers[1], r'^SIP latency reply\.handoff channel=17 mono=\d+\.\d+$')
         self.assertFalse(sip._calls)
         channel.on_user_left.assert_awaited_once_with(user)
 
@@ -67,5 +90,6 @@ class ScopedTranscriptTest(IsolatedAsyncioTestCase):
         session.call_id = worker.call_id
         self.assertEqual(await connector.forward_transcript(session), 'FORWARDED')
         connector.emit.assert_awaited_once_with(session,
-            f'$chatstream 17 --lang=de --call={worker.call_id} --seq=0 --status=final\nHallo Mira')
+            f'$chatstream 17 --lang=de --call={worker.call_id} --seq=0 --status=final'
+            ' --reply-style=sentences\nHallo Mira')
         self.assertEqual(await connector.forward_transcript(session), 'EMPTY')

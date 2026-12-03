@@ -96,14 +96,15 @@ impl Worker {
                 | "OK"
                 | "ASR_UNAVAILABLE"
                 | "EMPTY"
+                | "TURN"
                 | "QUEUED"
                 | "NO_CALL"
         ) || reply.strip_prefix("CALL ").is_some_and(|id|
             id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-        || reply.strip_prefix("TEXT ").is_some_and(|encoded| {
+        || ["TEXT ", "PART ", "TAIL "].iter().any(|prefix| reply.strip_prefix(prefix).is_some_and(|encoded| {
             !encoded.is_empty() && encoded.len() % 2 == 0
                 && encoded.bytes().all(|b| b.is_ascii_hexdigit())
-        }))
+        })))
         .then_some(reply)
     }
 }

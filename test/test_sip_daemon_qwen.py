@@ -161,6 +161,8 @@ class SipDaemonQwenTest(unittest.IsolatedAsyncioTestCase):
                     await call.state_changed(SimpleNamespace(name='ANSWERED'))
                     self.assertEqual(worker.state, final)
                     self.assertIsNone(worker.monitor)
+                    if worker.call_id in worker.draining:
+                        await worker.draining[worker.call_id][1]
                     self.assertEqual(worker.next_transcript(worker.call_id), 'NO_CALL')
                 finally:
                     await worker.hangup()
@@ -192,13 +194,14 @@ class SipDaemonQwenTest(unittest.IsolatedAsyncioTestCase):
                     await call.feed_turn()
                     language, pcm = await asyncio.wait_for(received, 1)
                     self.assertEqual(language, b'de')
-                    self.assertEqual(len(pcm), 20 * 160 * 4)
-                    await asyncio.wait_for(asyncio.gather(*worker.turns.tasks), 1)
+                    self.assertEqual(len(pcm), 8 * 160 * 4)
+                    if worker.speech.task:
+                        await asyncio.wait_for(worker.speech.task, 1)
                     self.assertEqual(worker.speech.next(), 'TEXT ' + b'Hallo Mira'.hex())
                 finally:
                     self.assertEqual(await worker.hangup(), 'ENDED')
 
-    async def test_hangup_does_not_wait_for_stuck_recognition(self):
+    async def test_hangup_returns_without_waiting_for_pending_recognition(self):
         active = asyncio.Event()
 
         async def stuck(_chunk):
@@ -217,7 +220,94 @@ class SipDaemonQwenTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(active.wait(), 1)
             await call.feed_turn()
             backend.transcribe.assert_awaited_once()
-            pending, = worker.turns.tasks
+            pending = worker.speech.task
         finally:
             self.assertEqual(await asyncio.wait_for(worker.hangup(), 1), 'ENDED')
+        self.assertFalse(pending.done())
+        self.assertEqual('EMPTY', worker.next_transcript(worker.call_id))
+        connector.gdo_disconnect = AsyncMock()
+        await worker.stop()
         self.assertTrue(pending.cancelled())
+
+    async def test_hangup_preserves_last_words_without_opening_a_turn(self):
+        call = FakeCall()
+        connector = SimpleNamespace(_account=Mock(make_call=Mock(return_value=call)),
+                                    is_connected=lambda: True)
+        backend = SimpleNamespace(transcribe=AsyncMock(return_value='Bis gleich'))
+        worker = OutboundWorker(connector, backend)
+        await worker.dial('0000000')
+        await asyncio.wait_for(call.answered.wait(), 1)
+        for _ in range(8):
+            call._rtp_session._output_queues['audio_record'].put_nowait(struct.pack('<h', 1500) * 160)
+        self.assertEqual('ENDED', await worker.hangup())
+        await asyncio.wait_for(worker.draining[worker.call_id][1], 1)
+        self.assertEqual('TAIL ' + 'Bis gleich'.encode().hex(), worker.next_transcript(worker.call_id))
+        self.assertEqual('NO_CALL', worker.next_transcript(worker.call_id))
+        self.assertEqual('NO_CALL', await worker.speak(worker.call_id, b'Hi'.hex()))
+
+    async def test_queuing_speech_does_not_block_control_requests(self):
+        worker = OutboundWorker(None)
+        worker.state = 'ANSWERED'
+        worker.call_id = 'e' * 32
+        worker.call = Mock()
+        started = asyncio.Event()
+        async def synthesize(*_):
+            started.set()
+            await asyncio.Future()
+        worker.synthesize = synthesize
+        self.assertEqual('QUEUED', await asyncio.wait_for(worker.speak(worker.call_id, b'Hi'.hex()), 1))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            self.assertEqual('EMPTY', worker.next_transcript(worker.call_id))
+        finally:
+            playback = worker.playback
+            worker.stop_monitor()
+            await asyncio.gather(playback, return_exceptions=True)
+
+    async def test_sentences_synthesize_in_order_without_waiting_for_full_reply(self):
+        worker = OutboundWorker(None)
+        worker.state = 'ANSWERED'
+        worker.call_id = 'e' * 32
+        worker.call = Mock()
+        first_started = asyncio.Event()
+        first_done = asyncio.Event()
+        spoken = []
+
+        async def synthesize(_call, text, _end):
+            spoken.append(text)
+            if text == 'First.':
+                first_started.set()
+                await first_done.wait()
+            return 'QUEUED'
+
+        worker.synthesize = synthesize
+        try:
+            self.assertEqual('QUEUED', await worker.speak(worker.call_id, b'First.'.hex()))
+            await asyncio.wait_for(first_started.wait(), 1)
+            self.assertEqual(['First.'], spoken)
+            self.assertEqual('NO_CALL', await worker.speak('f' * 32, b'Wrong call.'.hex()))
+            self.assertEqual('QUEUED', await worker.speak(worker.call_id, b'Second.'.hex()))
+            self.assertEqual(['First.'], spoken)
+            first_done.set()
+            await asyncio.wait_for(worker.playback, 1)
+            self.assertEqual(['First.', 'Second.'], spoken)
+        finally:
+            playback = worker.playback
+            worker.stop_monitor()
+            if playback:
+                await asyncio.gather(playback, return_exceptions=True)
+
+    async def test_pending_sentences_are_bounded_and_discarded_on_hangup(self):
+        worker = OutboundWorker(None)
+        worker.state = 'ANSWERED'
+        worker.call_id = 'e' * 32
+        worker.call = Mock()
+        worker.synthesize = AsyncMock()
+        for _ in range(worker.MAX_PENDING_SPEECH - 1):
+            self.assertEqual('QUEUED', await worker.speak(worker.call_id, b'Later.'.hex()))
+        self.assertEqual('BUSY', await worker.speak(worker.call_id, b'Overflow.'.hex()))
+        playback = worker.playback
+        worker.stop_monitor()
+        await asyncio.gather(playback, return_exceptions=True)
+        self.assertFalse(worker.pending_speech)
+        worker.synthesize.assert_not_awaited()

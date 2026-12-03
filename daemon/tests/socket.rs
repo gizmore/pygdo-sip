@@ -51,6 +51,9 @@ fn unix_socket_recovers_after_a_worker_exit_without_redialing() {
                     'ACCEPT 0123456789abcdef0123456789abcdef') echo OK ;;
                     'STATUS') echo ANSWERED ;;
                     'TRANSCRIPT') echo 'TEXT 48616c6c6f204d697261' ;;
+                    'TRANSCRIPT 0123456789abcdef0123456789abcdef') echo 'PART 48616c6c6f' ;;
+                    'TRANSCRIPT a123456789abcdef0123456789abcdef') echo TURN ;;
+                    'TRANSCRIPT b123456789abcdef0123456789abcdef') echo 'TAIL 427965' ;;
                     'HANGUP') echo ENDED ;;
                     'STOP') echo OK; exit 0 ;;
                   esac
@@ -77,6 +80,9 @@ fn unix_socket_recovers_after_a_worker_exit_without_redialing() {
     assert_eq!(request(&socket, "DIAL 0000001"), "DIALING");
     assert_eq!(request(&socket, "STATUS"), "ANSWERED");
     assert_eq!(request(&socket, "TRANSCRIPT"), "Hallo Mira");
+    assert_eq!(request(&socket, "TRANSCRIPT 0123456789abcdef0123456789abcdef"), "PART 48616c6c6f");
+    assert_eq!(request(&socket, "TRANSCRIPT a123456789abcdef0123456789abcdef"), "TURN");
+    assert_eq!(request(&socket, "TRANSCRIPT b123456789abcdef0123456789abcdef"), "TAIL 427965");
     assert_eq!(request(&socket, "HANGUP"), "ENDED");
     assert_eq!(request(&socket, "STOP"), "OK");
     assert!(guard.0.wait().unwrap().success());

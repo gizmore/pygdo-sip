@@ -7,44 +7,11 @@ import json
 import os
 from pathlib import Path
 import queue
-import struct
 import sys
 import tempfile
 import time
 from uuid import uuid4
-
-
-class CallSpeech:
-    def __init__(self, backend):
-        self.backend = backend
-        self.transcripts = deque(maxlen=4)
-        self.sequence = 0
-
-    async def transcribe(self, frames):
-        from gdo.audio.pcm import PCMChunk
-        from gdo.audio.stt import WhisperPCMBackend
-        # Telephone PCM is mono s16le at 8 kHz. Interpolate to the 16 kHz
-        # socket format without launching a resampler process per turn.
-        samples = [sample for sample, in struct.iter_unpack('<h', frames)]
-        if not samples:
-            return
-        pcm = bytearray(len(frames) * 2)
-        for i, sample in enumerate(samples):
-            following = samples[min(i + 1, len(samples) - 1)]
-            struct.pack_into('<hh', pcm, i * 4, sample, (sample + following) // 2)
-        sequence = self.sequence
-        self.sequence += 1
-        try:
-            text = await self.backend.transcribe(PCMChunk(WhisperPCMBackend.FORMAT, sequence, bytes(pcm)))
-        except (OSError, EOFError, RuntimeError, ValueError):
-            self.transcripts.append('ASR_UNAVAILABLE')
-            return
-        if text.strip():
-            utf8 = text.strip().encode()[:2048].decode('utf-8', errors='ignore').encode()
-            self.transcripts.append('TEXT ' + utf8.hex())
-
-    def next(self):
-        return self.transcripts.popleft() if self.transcripts else 'EMPTY'
+from gdo.sip.daemon.streaming import CallSpeech
 
 
 class LatestFrames(asyncio.Queue):
@@ -72,12 +39,19 @@ async def monitor_rtp(call, turns):
         return
     frames = LatestFrames(maxsize=25)
     rtp._output_queues['audio_record'] = frames
-    while True:
-        frame = await frames.get()
-        frames.task_done()
-        if frame is None:
-            break
-        turns.feed(frame)
+    try:
+        while True:
+            frame = await frames.get()
+            frames.task_done()
+            if frame is None:
+                break
+            turns.feed(frame)
+    finally:
+        while not frames.empty():
+            frame = frames.get_nowait()
+            frames.task_done()
+            if frame is not None:
+                turns.feed(frame)
 
 
 class TimedRtpSocket:
@@ -156,7 +130,8 @@ class PiperStream:
         await self.stream_done_future
 
 
-async def queue_piper_pcm(reader, rate, call, current):
+async def queue_piper_pcm(reader, rate, call, current, on_first_frame=lambda: None,
+                          on_stream=lambda stream: None):
     import audioop
     stream = PiperStream()
     attached = False
@@ -179,6 +154,8 @@ async def queue_piper_pcm(reader, rate, call, current):
                 release_after_playback(call, stream)
                 await call.call_handler.audio_queue.put(('audio', stream))
                 attached = True
+                on_stream(stream)
+                on_first_frame()
         if not current():
             return 'NO_CALL'
         if tail or not attached:
@@ -191,6 +168,8 @@ async def queue_piper_pcm(reader, rate, call, current):
 
 
 class OutboundWorker:
+    MAX_PENDING_SPEECH = 8
+
     def __init__(self, connector, qwen=None, trace=lambda event: None):
         self.connector = connector
         self.trace = trace
@@ -201,7 +180,10 @@ class OutboundWorker:
         self.monitor = None
         self.rtp_trace = None
         self.speech = None
-        self.turns = None
+        self.draining = {}
+        self.playback = None
+        self.pending_speech = deque()
+        self.audio_streams = set()
         self.state = 'IDLE'
 
     def active(self):
@@ -249,9 +231,7 @@ class OutboundWorker:
         call._pygdo_trace = mark
         mark('incoming.ring' if incoming else 'dial.start')
         if self.qwen:
-            from gdo.sip.connector.SIP import SpeechTurn
-            self.speech = CallSpeech(self.qwen)
-            self.turns = SpeechTurn(self.speech.transcribe, max_pending=1)
+            self.speech = CallSpeech(self.qwen, mark)
 
         async def state_changed(state):
             if self.call is not call or self.state in ('ENDED', 'FAILED', 'BUSY'):
@@ -266,8 +246,8 @@ class OutboundWorker:
                 self.state = 'ANSWERED'
                 if self.rtp_trace is None:
                     self.rtp_trace = asyncio.create_task(trace_rtp(call, mark))
-                if self.turns is not None and self.monitor is None:
-                    self.monitor = asyncio.create_task(monitor_rtp(call, self.turns))
+                if self.speech is not None and self.monitor is None:
+                    self.monitor = asyncio.create_task(monitor_rtp(call, self.speech))
 
         async def ended(_reason):
             mark('hangup.callback')
@@ -295,13 +275,45 @@ class OutboundWorker:
         if self.rtp_trace is not None:
             self.rtp_trace.cancel()
             self.rtp_trace = None
-        if self.monitor is not None:
-            self.monitor.cancel()
-            self.monitor = None
-        if self.turns is not None:
-            for pending in self.turns.tasks:
-                pending.cancel()
-            self.turns = None
+        monitor, self.monitor = self.monitor, None
+        if monitor is not None:
+            monitor.cancel()
+        if self.playback is not None:
+            self.playback.cancel()
+            self.playback = None
+        self.pending_speech.clear()
+        self.audio_streams.clear()
+        speech, self.speech = self.speech, None
+        if speech is not None and (monitor is not None or speech.task or speech.voice_frames or speech.transcripts):
+            token = self.call_id
+            async def finish():
+                if monitor is not None:
+                    await asyncio.gather(monitor, return_exceptions=True)
+                speech.finish()
+                if speech.task:
+                    try:
+                        await asyncio.wait_for(speech.task, 10)
+                    except TimeoutError:
+                        speech.mark('asr.hangup_drain_timeout')
+            self.prune_draining()
+            if len(self.draining) >= 4:
+                self.discard_transcript(next(iter(self.draining)))
+            expiry = asyncio.get_running_loop().call_later(15, self.discard_transcript, token)
+            self.draining[token] = speech, asyncio.create_task(finish()), expiry
+
+    def discard_transcript(self, token):
+        if entry := self.draining.pop(token, None):
+            speech, task, expiry = entry
+            expiry.cancel()
+            task.cancel()
+            if speech.task:
+                speech.task.cancel()
+
+    def prune_draining(self):
+        now = asyncio.get_running_loop().time()
+        for token, (_, _, expiry) in list(self.draining.items()):
+            if now >= expiry.when():
+                self.discard_transcript(token)
 
     async def speak(self, token, encoded):
         call = self.call
@@ -315,10 +327,45 @@ class OutboundWorker:
             return 'FAILED'
         if not text.strip() or not text.isprintable():
             return 'FAILED'
+        synthesizing = self.playback is not None and not self.playback.done()
+        if len(self.pending_speech) + len(self.audio_streams) + synthesizing >= self.MAX_PENDING_SPEECH:
+            return 'BUSY'
+        speech = self.speech
+        call._pygdo_trace(f'tts.queued mono={time.monotonic():.3f}')
+        self.pending_speech.append((text, speech.last_voice if speech else None))
+        if not synthesizing:
+            self.playback = asyncio.create_task(self.play_pending(call, token))
+        return 'QUEUED'
+
+    async def play_pending(self, call, token):
+        while (self.pending_speech and self.call is call and
+               self.call_id == token and self.state == 'ANSWERED'):
+            text, end_of_speech = self.pending_speech.popleft()
+            await self.play_reply(call, text, end_of_speech)
+
+    def track_audio(self, stream):
+        self.audio_streams.add(stream)
+        stream.stream_done_future.add_done_callback(lambda _: self.audio_streams.discard(stream))
+
+    async def play_reply(self, call, text, end_of_speech):
+        try:
+            if await self.synthesize(call, text, end_of_speech) == 'FAILED':
+                call._pygdo_trace('tts.failed')
+        except (OSError, RuntimeError, ValueError):
+            call._pygdo_trace('tts.failed')
+
+    async def synthesize(self, call, text, end_of_speech):
         binary = os.environ.get('MIRA_SIP_PIPER') or str(Path.home() / 'data/piper-venv/bin/piper')
         model = os.environ.get('MIRA_SIP_PIPER_MODEL') or str(
             Path.home() / 'data/piper-voices/de_DE-kerstin-medium.onnx')
         rate = json.loads(Path(model + '.json').read_text())['audio']['sample_rate']
+        started = time.monotonic()
+
+        def first_pcm():
+            now = time.monotonic()
+            age = f' audio_end_age={now - end_of_speech:.3f}s' if end_of_speech is not None else ''
+            call._pygdo_trace(f'tts.first_pcm{age} piper_s={now - started:.3f} mono={now:.3f}')
+
         proc = await asyncio.create_subprocess_exec(
             binary, '--model', model, '--output-raw', stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
@@ -327,7 +374,8 @@ class OutboundWorker:
                 proc.stdin.write(text.encode() + b'\n')
                 proc.stdin.close()
                 result = await queue_piper_pcm(proc.stdout, rate, call,
-                    lambda: self.call is call and self.state == 'ANSWERED')
+                    lambda: self.call is call and self.state == 'ANSWERED',
+                    first_pcm, self.track_audio)
                 if result != 'QUEUED':
                     return result
                 return result if await proc.wait() == 0 else 'FAILED'
@@ -340,9 +388,16 @@ class OutboundWorker:
                 await proc.wait()
 
     def next_transcript(self, token):
-        if self.state != 'ANSWERED' or token != self.call_id:
-            return 'NO_CALL'
-        return self.speech.next() if self.speech else 'EMPTY'
+        self.prune_draining()
+        if self.state == 'ANSWERED' and token == self.call_id:
+            return self.speech.next() if self.speech else 'EMPTY'
+        if token in self.draining:
+            speech, task, _ = self.draining[token]
+            reply = speech.next(ended=True)
+            if reply != 'EMPTY' or not task.done():
+                return reply
+            self.discard_transcript(token)
+        return 'NO_CALL'
 
     async def hangup(self):
         if not self.active():
@@ -360,12 +415,26 @@ class OutboundWorker:
 
     async def stop(self):
         await self.hangup()
+        drains = [task for _, task, _ in self.draining.values()]
+        drains += [speech.task for speech, _, _ in self.draining.values() if speech.task]
+        for token in list(self.draining):
+            self.discard_transcript(token)
+        await asyncio.gather(*drains, return_exceptions=True)
         if self.connector.is_connected():
             await self.connector.gdo_disconnect('')
         return 'OK'
 
 
-async def run(secrets, output, qwen_language=None):
+def sip_qwen_socket():
+    from gdo.audio.qwen_socket import shared_qwen_socket
+
+    if path := os.environ.get('MIRA_SIP_QWEN_SOCKET'):
+        return Path(path).expanduser()
+    dedicated = Path.home() / '.local/run/mira-qwen-sip/stt.sock'
+    return dedicated if dedicated.is_socket() else shared_qwen_socket()
+
+
+async def run(secrets, output, qwen_language=None, qwen_socket=None):
     from gdo.base.Logger import Logger
     from gdo.sip.connector.SIP import SIP
 
@@ -378,9 +447,15 @@ async def run(secrets, output, qwen_language=None):
 
     qwen = None
     if qwen_language:
-        from gdo.audio.qwen_socket import shared_qwen_backend
+        from gdo.audio.qwen_socket import QwenSocketBackend
         try:
-            qwen = shared_qwen_backend(qwen_language)
+            path = qwen_socket if qwen_socket is not None else sip_qwen_socket()
+            if not path.is_socket():
+                raise RuntimeError('SIP Qwen daemon socket is missing.')
+            qwen = QwenSocketBackend(path, qwen_language)
+            Logger.debug('SIP ASR using ' + (
+                'dedicated Qwen socket.' if path == Path.home() / '.local/run/mira-qwen-sip/stt.sock'
+                else 'configured or shared Qwen socket.'))
         except (RuntimeError, ValueError):
             print('ASR_UNAVAILABLE', file=output, flush=True)
             return
@@ -438,7 +513,7 @@ def main():
     parser.add_argument('--live', required=True, type=Path, metavar='SECRETS_TOML')
     parser.add_argument('--qwen-language', metavar='ISO639_1')
     parser.add_argument('--auto-qwen', action='store_true',
-                        help='Use the shared Qwen socket if present at worker startup.')
+                        help='Use the dedicated or shared Qwen socket at worker startup.')
     args = parser.parse_args()
     # Keep third-party prints separate from the protocol, including during
     # import. The helper is deliberately silent about its SIP account.
@@ -453,11 +528,10 @@ def main():
         with tempfile.TemporaryDirectory(prefix='mira-sip-worker-') as logs:
             Logger.init(logs + os.sep)
             language = args.qwen_language
-            if args.auto_qwen and not language:
-                from gdo.audio.qwen_socket import shared_qwen_socket
-                if shared_qwen_socket().is_socket():
-                    language = 'de'
-            asyncio.run(run(args.live, output, language))
+            stt_socket = sip_qwen_socket() if language or args.auto_qwen else None
+            if args.auto_qwen and not language and stt_socket.is_socket():
+                language = 'de'
+            asyncio.run(run(args.live, output, language, stt_socket))
 
 
 if __name__ == '__main__':

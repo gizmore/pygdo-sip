@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 import stat
 import sys
+import time
 
 from gdo.base.Logger import Logger
 from gdo.core.GDT_UserType import GDT_UserType
@@ -18,6 +19,7 @@ class SIP(Transport):
                            Path.home() / '.local/run/mira-sip/sip.sock')
         self.child = None
         self.incoming_task = None
+        self.restart_helper_on_start = os.environ.get('MIRA_SIP_RESTART_ON_DOG_START') == '1'
 
     async def request(self, command, timeout):
         async with asyncio.timeout(timeout):
@@ -30,7 +32,7 @@ class SIP(Transport):
                 writer.close()
 
     async def forward_transcript(self, session):
-        """Forward at most one turn, using the token pinned to this Dog channel."""
+        """Forward a private transcript update, pinned to this call token."""
         from gdo.audio.whisper import render_chatstream
         token = session.call_id
         if not re.fullmatch(r'[0-9a-f]{32}', token):
@@ -38,16 +40,37 @@ class SIP(Transport):
         reply = await self.request('TRANSCRIPT ' + token, 3)
         if reply in {'EMPTY', 'NO_CALL', 'ASR_UNAVAILABLE'}:
             return reply
-        if not reply.startswith('TEXT '):
+        kind, _, payload = reply.partition(' ')
+        statuses = {'PART': 'partial', 'TEXT': 'final', 'TURN': 'final', 'TAIL': 'ended'}
+        if kind not in statuses or (kind != 'TURN' and not payload):
             raise RuntimeError('Unexpected SIP transcript reply.')
-        text = ' '.join(bytes.fromhex(reply[5:]).decode().split())
-        if not text:
+        text = ' '.join(bytes.fromhex(payload).decode().split())
+        if not text and kind != 'TURN':
             return 'EMPTY'
         event = render_chatstream(int(session.channel.get_id()), token,
                                   session.transcript_sequence, 'de', text)
+        if kind in ('PART', 'TAIL'):
+            header, _, body = event.partition('\n')
+            header = header.removesuffix('--status=final')
+            event = f'{header}--status={statuses[kind]} --reply=0\n{body}'
+        elif kind in ('TURN', 'TEXT'):
+            event = event.replace('\n', ' --reply-style=sentences\n', 1)
         session.transcript_sequence += 1
+        if kind in ('TURN', 'TEXT'):
+            Logger.debug(f'SIP latency transcript.forward channel={session.channel.get_id()}'
+                         f' seq={session.transcript_sequence - 1} mono={time.monotonic():.3f}')
         await self.emit(session, event)
         return 'FORWARDED'
+
+    async def restart_existing_helper(self):
+        """Stop the previous helper once, without killing a process or unlinking its socket."""
+        try:
+            await self.request('STOP', 15)
+        except FileNotFoundError:
+            return
+        async with asyncio.timeout(2):
+            while self.socket.exists():
+                await asyncio.sleep(.025)
 
     async def gdo_connect(self):
         directory = self.socket.parent
@@ -58,6 +81,9 @@ class SIP(Transport):
             if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
                     or stat.S_IMODE(info.st_mode) != 0o700):
                 raise PermissionError('unsafe runtime directory')
+            if self.restart_helper_on_start:
+                await self.restart_existing_helper()
+                self.restart_helper_on_start = False
             try:
                 state = await self.request('STATUS', 2)
             except FileNotFoundError:
@@ -171,9 +197,13 @@ class SIP(Transport):
                         await self.emit(session, chatstream_begin(session.channel.get_id()))
                     elif identity != 'NO_CALL' or state not in ('DIALING', 'RINGING'):
                         break
-                if session.chat_started and await self.forward_transcript(session) == 'NO_CALL':
-                    break
-                await asyncio.sleep(.25)
+                if session.chat_started:
+                    disposition = await self.forward_transcript(session)
+                    if disposition == 'NO_CALL':
+                        break
+                    if disposition == 'FORWARDED':
+                        continue
+                await asyncio.sleep(.1 if session.chat_started else .25)
         except (OSError, ValueError, RuntimeError) as error:
             Logger.warning(f'SIP call bridge stopped: {type(error).__name__}.')
         finally:
@@ -183,6 +213,8 @@ class SIP(Transport):
         reply = ' '.join(text.split()).encode('utf-8')
         if not session.chat_started or not 0 < len(reply) <= 1024:
             raise RuntimeError('SIP reply unavailable or too long.')
+        Logger.debug(f'SIP latency reply.handoff channel={session.channel.get_id()}'
+                     f' mono={time.monotonic():.3f}')
         if await self.request(f'SPEAK {session.call_id} {reply.hex()}', 12) != 'QUEUED':
             raise RuntimeError('SIP reply was not queued.')
 

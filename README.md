@@ -21,6 +21,14 @@ SIP events do not send Ctrl+C to the agent console.
 Replies are bidirectional: a normal PyGDO `send_to_channel()` addressed to
 that exact active channel is rendered through TTS/PCM into that call only.
 After the call ends, the channel mapping is removed and sending fails safely.
+On the daemon path, final call turns advertise `--reply-style=sentences`.
+When answering such a turn, send the first complete spoken sentence to
+that call channel with `$say.in <channel_id> --prefix=0 <sentence>` as soon
+as it is ready, then send any remaining sentences separately as needed.
+Don't send the first sentence again with the final reply. Piper starts
+immediately on the first accepted sentence, and later chunks play in order.
+The bounded queue rejects overflow and drops pending speech when the call
+ends. No draft text or unrelated assistant output is forwarded.
 
 The automated tests use fake calls and never dial. To test a real call
 deliberately, check `$server SIP status` in the authenticated owner console,
@@ -38,10 +46,17 @@ in a private, owned 0700 directory. An enabled SIP connector requests
 registration in the background so it can receive calls. It does not dial.
 Dog attaches an incoming call to a private per-call channel as a guest,
 then asks the helper to answer that exact call. With Dog disconnected, a
-new call is not answered. The helper attaches to shared Qwen if present
-when the worker starts. Disconnecting or restarting Dog leaves the
-helper running for reuse. After upgrading the SIP protocol, rebuild the
-helper and restart both the helper and Dog. Set `MIRA_SIP_LEGACY=1` to retain
+new call is not answered. At startup the helper prefers the dedicated
+Qwen socket at `~/.local/run/mira-qwen-sip/stt.sock` if present, otherwise
+it uses the shared Qwen socket. Start a second Qwen worker with its own
+private runtime directory, socket, and `qwen_worker --model PATH` before
+starting the SIP helper. `MIRA_SIP_QWEN_SOCKET` explicitly overrides that
+selection without changing other clients. The live `mira-dog-launch` launcher stops the
+previous SIP helper once on startup so the new worker registers afresh.
+This ends any call owned by the previous helper. Ordinary SIP reconnects
+reuse the worker; other launchers opt in with `MIRA_SIP_RESTART_ON_DOG_START=1`.
+Set it to `0` for a deliberately shared helper. After upgrading the SIP
+protocol, rebuild the helper before restarting Dog. Set `MIRA_SIP_LEGACY=1` to retain
 the old connector instead; stop the daemon before using the same account there.
 
 `daemon/` is a separately launched Linux process. It owns a private Unix
@@ -52,7 +67,9 @@ reply, capture the answered call's token with `CALLID` and send
 `SPEAK <that-token> <hex-encoded UTF-8 text>` to the private socket. This
 uses local German Piper speech with Dog's configured German voice; standalone
 workers can override the binary and model with `MIRA_SIP_PIPER` and
-`MIRA_SIP_PIPER_MODEL`. `QUEUED` is not proof of audible playback.
+`MIRA_SIP_PIPER_MODEL`. `QUEUED` means the worker accepted a synthesis
+job, not that it finished or that audio was heard. Playback starts with
+the first available PCM, while the control socket remains responsive.
 Never look up a fresh token to deliver a delayed reply to an earlier call.
 No third-party Rust crates are needed.
 
@@ -80,10 +97,23 @@ The socket is restricted to its owner by a mode-0700 directory. A worker
 failure or a 12-second reply timeout returns `WORKER_LOST` and never redials;
 verify the call is down before trying again. Use `STOP` for clean socket removal.
 
-For receive-only transcription, start the shared Qwen daemon described in
+For transcription, start the shared Qwen daemon described in
 the Audio module README and append `--qwen-language de` to the SIP worker's
 arguments. This only connects to the existing ASR socket; it never loads a
-second model. Use `TRANSCRIPT` on the SIP control socket to retrieve the
-next recognized turn while the daemon is running. Turns are kept in a
-four-entry in-memory buffer; no audio or transcripts are written to disk by
-this path or sent to Dog or Codex.
+second model. For the duration of a call the RTP reader continuously feeds
+one recognizer pipeline. Qwen's socket still takes finite PCM buffers, so
+the pipeline decodes rolling snapshots during speech and overlaps long
+windows. Recognition and playback do not stop the RTP capture.
+
+On the private control socket, `TRANSCRIPT <call-token>` returns stable
+text at sentence boundaries or 32 words (`PART`). After a short pause it
+returns the remainder (`TEXT`), or `TURN` when all words were already
+sent. Dog forwards the partial text with `--reply=0`; only the turn end
+asks for a reply. On hangup, pending text can drain as `TAIL` for that
+same call (`--reply=0`, no audio reply). Buffered audio and text are
+bounded and held only in memory. The Dog connector forwards them only
+to the private agent bridge; a standalone worker does not contact Dog.
+
+Compare the old delay and the new one on a live call from end of speech
+to the first audible reply. `tts.first_pcm audio_end_age=…` is the local
+time to queue the first speech frames, not a measurement at the handset.
