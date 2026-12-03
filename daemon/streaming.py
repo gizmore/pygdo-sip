@@ -29,9 +29,10 @@ class CallSpeech:
     MAX_JOBS = 8
     MAX_MESSAGES = 64
 
-    def __init__(self, backend, mark=lambda event: None):
+    def __init__(self, backend, mark=lambda event: None, vad=None):
         self.backend = backend
         self.mark = mark
+        self.vad = vad
         self.transcripts = deque(maxlen=self.MAX_MESSAGES)
         self.jobs = deque()
         self.task = None
@@ -53,6 +54,13 @@ class CallSpeech:
             return
         level = max(abs(value) for value, in struct.iter_unpack('<h', frame))
         loud = level >= max(120, self.noise_floor + 100)
+        if self.vad is not None:
+            try:
+                loud = self.vad(frame)
+            except Exception:
+                # Optional detector failures must not break the call.
+                self.mark('vad.failed_using_level')
+                self.vad = None
         if not self.frames:
             if not loud:
                 self.noise_floor = .95 * self.noise_floor + .05 * level

@@ -170,10 +170,11 @@ async def queue_piper_pcm(reader, rate, call, current, on_first_frame=lambda: No
 class OutboundWorker:
     MAX_PENDING_SPEECH = 8
 
-    def __init__(self, connector, qwen=None, trace=lambda event: None):
+    def __init__(self, connector, qwen=None, trace=lambda event: None, vad_factory=None):
         self.connector = connector
         self.trace = trace
         self.qwen = qwen
+        self.vad_factory = vad_factory
         self.call = None
         self.call_id = None
         self.task = None
@@ -231,7 +232,7 @@ class OutboundWorker:
         call._pygdo_trace = mark
         mark('incoming.ring' if incoming else 'dial.start')
         if self.qwen:
-            self.speech = CallSpeech(self.qwen, mark)
+            self.speech = CallSpeech(self.qwen, mark, vad=self.vad_factory() if self.vad_factory else None)
 
         async def state_changed(state):
             if self.call is not call or self.state in ('ENDED', 'FAILED', 'BUSY'):
@@ -459,7 +460,15 @@ async def run(secrets, output, qwen_language=None, qwen_socket=None):
         except (RuntimeError, ValueError):
             print('ASR_UNAVAILABLE', file=output, flush=True)
             return
-    worker = OutboundWorker(WorkerConnector(), qwen=qwen, trace=Logger.debug)
+    vad_factory = None
+    if qwen and (vad_model := os.environ.get('MIRA_SIP_SILERO_MODEL')):
+        try:
+            from gdo.stt.vad import silero_factory
+            vad_factory = silero_factory(vad_model)
+        except Exception:
+            Logger.warning('SIP Silero VAD could not load; using the existing level detector.')
+    worker = OutboundWorker(WorkerConnector(), qwen=qwen, trace=Logger.debug,
+                            vad_factory=vad_factory)
     while request := await asyncio.to_thread(sys.stdin.readline, 2112):
         request = request.rstrip('\n')
         try:
