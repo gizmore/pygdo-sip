@@ -779,6 +779,9 @@ class SIP(Connector):
         Mira bridge preserves the complete event envelope, including call and
         sequence metadata, and routes it directly to the agent terminal.
         """
+        name = {'$chatstreambegin': 'call_begin', '$chatstream': 'transcript',
+                '$chatstreamend': 'call_end'}.get(event.partition(' ')[0], 'call_event')
+        self.message_flow('in', 'session', 'received', event=name, layer='adapter')
         await asyncio.to_thread(send_to_mira, chat_show_context(event), interrupt=False)
 
     async def gdo_send_to_channel(self, msg: Message):
