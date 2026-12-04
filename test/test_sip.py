@@ -15,6 +15,7 @@ from gdo.base.Logger import Logger
 
 from gdo.base.Application import Application
 from gdo.base.Render import Mode
+from gdo.core.GDT_UserType import GDT_UserType
 
 class SIPTest(unittest.IsolatedAsyncioTestCase):
     def test_speedport_incoming_answer_advertises_the_rtp_bind_endpoint(self):
@@ -75,11 +76,30 @@ class SIPTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual('$chatstream 12 hello', chatstream(12, 'hello'))
 
     def test_phone_field_normalizes_and_rejects_invalid_values(self):
-        phone = GDT_Phone().val('+49 (151) 123-45678')
-        self.assertEqual('004915112345678', phone.get_val())
-        self.assertTrue(phone.validate(phone.get_val()))
-        self.assertIsNone(GDT_Phone.normalize_number('anonymous'))
-        self.assertIsNone(GDT_Phone.normalize_number('+49-call-me'))
+        phone = GDT_Phone()
+        canonical = '004915112345678'
+        for raw in ('+49 (151) 123-45678', ' 0049.151/123-45678 ', canonical):
+            with self.subTest(raw=raw):
+                self.assertEqual(canonical, phone.val([raw]).get_val())
+                self.assertEqual(canonical, phone.get_value())
+                self.assertEqual(canonical, phone.to_val(raw))
+                self.assertEqual(canonical, phone.to_value(raw))
+                self.assertEqual(canonical, phone.value(raw).get_value())
+                self.assertTrue(phone.validate(raw))
+        self.assertEqual('05111234567', phone.to_val('0511 1234567'))
+        self.assertTrue(phone.val([]).validate(phone.get_val()))
+        self.assertIsNone(phone.to_value(None))
+        self.assertIsNone(phone.to_val(''))
+        self.assertFalse(GDT_Phone().not_null().validate(None))
+        self.assertEqual('', phone.html_pattern())
+        for bad in ('anonymous', '+49-call-me', '49+15112345678', '123456', '9' * 33, '４９１５１１２３４５６７８'):
+            with self.subTest(bad=bad):
+                self.assertEqual(bad, phone.val(bad).get_val())
+                self.assertFalse(phone.validate(bad))
+                self.assertIsNone(phone.get_value())
+                self.assertIsNone(phone_dialstring(bad))
+                with self.assertRaises(ValueError):
+                    phone.to_val(bad)
 
     def test_secrets_require_server_values(self):
         with tempfile.NamedTemporaryFile('w', suffix='.toml') as secret:
@@ -190,18 +210,30 @@ class SIPTest(unittest.IsolatedAsyncioTestCase):
                 return 34
 
         class Channel:
+            def __init__(self, number):
+                self.number = number
+
             def get_id(self):
-                return '12'
+                return str(self.number)
 
             async def on_user_joined(self, user):
                 return None
 
         class Server:
+            def __init__(self):
+                self.calls = []
+                self.users = {}
+
+            async def get_or_create_user(self, username, displayname, user_type):
+                return self.users.setdefault(username, SimpleNamespace(
+                    username=username, displayname=displayname, user_type=user_type))
+
             async def on_user_joined(self, user, channel):
                 return None
 
             def get_or_create_channel(self, name, display_name, user):
-                return Channel()
+                self.calls.append(name)
+                return Channel(11 + len(self.calls))
 
         class Call:
             def __init__(self):
@@ -214,6 +246,9 @@ class SIPTest(unittest.IsolatedAsyncioTestCase):
 
             async def start(self):
                 self.started = True
+
+            async def accept(self):
+                pass
 
             def on_frame_received(self, callback):
                 self.frame_callback = callback
@@ -249,6 +284,15 @@ class SIPTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], emitted)
         await connector.gdo_call_state(session, SimpleNamespace(name='ANSWERED'))
         self.assertEqual(['$chatstreambegin 12 --lang=de'], emitted)
+        direct = await connector.gdo_call_phone('0049 (151) 123-45678')
+        inbound = Call()
+        inbound.caller_id = '+49 151 123 45678'
+        await connector.gdo_incoming_call(inbound)
+        self.assertIs(session.user, direct.user)
+        self.assertIs(session.user, connector._calls['14'].user)
+        self.assertEqual('4915112345678', session.user.username)
+        self.assertEqual(GDT_UserType.GHOST, session.user.user_type)
+        self.assertEqual(3, len(set(connector._server.calls)))
 
     async def test_whisper_event_keeps_call_metadata(self):
         class Channel:

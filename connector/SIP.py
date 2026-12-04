@@ -384,21 +384,7 @@ def phone_username(caller_id: object) -> str | None:
 
 
 def phone_dialstring(phone: object) -> str | None:
-    """Return a SIP dial string while preserving an explicit 00 prefix.
-
-    A caller/user identity is canonicalised without punctuation, but a router
-    may require ``00`` for an international outbound call.  Keep those two
-    responsibilities separate.
-    """
-    if not isinstance(phone, str):
-        return None
-    value = phone.strip()
-    if value.startswith('+'):
-        value = f'00{value[1:]}'
-    if any(char not in '0123456789 ()-./' for char in value):
-        return None
-    digits = ''.join(char for char in value if char.isdigit())
-    return digits if 7 <= len(digits) <= 32 else None
+    return GDT_Phone.normalize_number(phone)
 
 
 def is_private_sip_registrar(endpoint: str) -> bool:
@@ -654,12 +640,9 @@ class SIP(Connector):
 
     async def gdo_incoming_call(self, call) -> None:
         username = phone_username(getattr(call, 'caller_id', None))
-        if username is None:
-            username = f'ghost-{uuid4().hex}'
-            user_type = GDT_UserType.GHOST
-        else:
-            user_type = GDT_UserType.MEMBER
-        user = await self._server.get_or_create_user(username, username, user_type)
+        username = username or f'ghost-{uuid4().hex}'
+        # A caller ID is a routing hint, not proof of account ownership.
+        user = await self._server.get_or_create_user(username, username, GDT_UserType.GHOST)
         channel = self._server.get_or_create_channel(f'call-{uuid4().hex}', username, user)
         await self._server.on_user_joined(user, channel)
         await channel.on_user_joined(user)
@@ -672,17 +655,16 @@ class SIP(Connector):
         await call.accept()
 
     async def gdo_call_user(self, user) -> SIPCall:
-        number = phone_dialstring(user.get_setting_val('phone'))
-        if number is None:
+        phone = user.get_setting_val('phone')
+        if phone_dialstring(phone) is None:
             raise ValueError('Target user has no phone number.')
-        return await self.gdo_call_number(number, user)
+        return await self.gdo_call_phone(phone)
 
     async def gdo_call_phone(self, phone: object) -> SIPCall:
         """Call a number through an owner-authorized direct-dial command.
 
-        Directly dialed numbers use a per-number ghost identity only for the
-        lifetime of the call.  They do not create a member account or confer
-        any identity-based permissions.
+        Reuse the SIP user named by the normalized number, without linking it
+        to the source contact or granting any permissions.
         """
         number = phone_dialstring(phone)
         username = phone_username(number)
