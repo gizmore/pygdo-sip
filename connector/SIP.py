@@ -737,6 +737,8 @@ class SIP(Connector):
 
     async def transcribe(self, session: SIPCall, frames: bytes) -> None:
         Logger.debug(f'SIP speech turn received ({len(frames)} PCM bytes).')
+        from gdo.audio.module_audio import module_audio
+        from gdo.audio.stt_profiles import profile_model
         from gdo.audio.whisper import transcribe_file
 
         try:
@@ -747,6 +749,9 @@ class SIP(Connector):
             raise RuntimeError('SIP call has no valid numeric channel id.')
         sequence = session.transcript_sequence
         session.transcript_sequence += 1
+        audio_module = module_audio.instance()
+        model = (profile_model(audio_module.get_config_val('audio_stt_backend'), audio_module.get_config_val)
+                 if audio_module else None)
 
         with tempfile.NamedTemporaryFile(suffix='.wav') as audio:
             with wave.open(audio, 'wb') as writer:
@@ -764,6 +769,7 @@ class SIP(Connector):
                 session.call_id,
                 sequence,
                 emit,
+                profile=model,
             )
 
     async def emit(self, session: SIPCall, event: str) -> None:

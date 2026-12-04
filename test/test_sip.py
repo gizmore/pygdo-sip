@@ -301,10 +301,11 @@ class SIPTest(unittest.IsolatedAsyncioTestCase):
 
         emitted = []
 
-        async def transcribe_file(audio_file, channel_id, call_id, sequence, emit):
+        async def transcribe_file(audio_file, channel_id, call_id, sequence, emit, *, profile):
             self.assertEqual(12, channel_id)
             self.assertEqual('call-42', call_id)
             self.assertEqual(0, sequence)
+            self.assertEqual('small', profile)
             await emit('$chatstream 12 --lang=de --call=call-42 --seq=0 --status=final\nHallo')
 
         connector = SIP()
@@ -314,7 +315,10 @@ class SIPTest(unittest.IsolatedAsyncioTestCase):
 
         connector.emit = emit
         session = SIPCall(object(), object(), Channel(), call_id='call-42')
-        with patch('gdo.audio.whisper.transcribe_file', transcribe_file):
+        with patch('gdo.audio.whisper.transcribe_file', transcribe_file), \
+                patch('gdo.audio.module_audio.module_audio.instance') as audio_module:
+            config = {'audio_stt_backend': 'accurate', 'audio_stt_accurate': 'small'}
+            audio_module.return_value.get_config_val.side_effect = config.get
             await connector.transcribe(session, b'\0\0' * 160)
 
         self.assertEqual(
