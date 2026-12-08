@@ -22,7 +22,7 @@ class module_sip(GDO_Module):
     def gdo_dependencies(self) -> list:
         return ['account', 'audio', 'mira']
 
-    def gdo_init(self):
+    def gdo_init_gdts(self):
         Connector.register(LegacySIP if os.getenv('MIRA_SIP_LEGACY') == '1' else SIP, False)
 
     async def gdo_install(self):
