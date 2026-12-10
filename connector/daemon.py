@@ -1,5 +1,6 @@
 """Dog-side control client. Only the detached SIP worker registers with the PBX."""
 import asyncio
+import fcntl
 import os
 import re
 from pathlib import Path
@@ -9,6 +10,7 @@ import time
 
 from gdo.base.Logger import Logger
 from gdo.core.GDT_UserType import GDT_UserType
+from gdo.audio.stt_services import probe_services
 from gdo.sip.connector.SIP import SIP as Transport, SIPCall, chatstream_begin
 
 
@@ -66,11 +68,52 @@ class SIP(Transport):
         """Stop the previous helper once, without killing a process or unlinking its socket."""
         try:
             await self.request('STOP', 15)
-        except FileNotFoundError:
+        except (FileNotFoundError, ConnectionRefusedError):
+            # A refused connection is handled by the regular startup probe.
             return
         async with asyncio.timeout(2):
             while self.socket.exists():
                 await asyncio.sleep(.025)
+
+    async def probe_helper(self):
+        """Return the listener's status, or None when a new helper may bind."""
+        try:
+            return await self.request('STATUS', 2)
+        except FileNotFoundError:
+            return None
+        except ConnectionRefusedError:
+            pass
+
+        # Serialize stale-socket recovery across connector processes. This is
+        # inside the verified private runtime directory.
+        lock_path = self.socket.with_name(self.socket.name + '.recovery.lock')
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                before = self.socket.lstat()
+            except FileNotFoundError:
+                return None
+            if not stat.S_ISSOCK(before.st_mode) or before.st_uid != os.getuid():
+                raise PermissionError('refusing to move an unexpected SIP socket path')
+            try:
+                return await self.request('STATUS', 2)
+            except FileNotFoundError:
+                return None
+            except ConnectionRefusedError:
+                pass
+            try:
+                after = self.socket.lstat()
+            except FileNotFoundError:
+                return None
+            if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+                raise RuntimeError('SIP socket changed during startup')
+            archive = self.socket.with_name(f'{self.socket.name}.stale-{time.time_ns()}')
+            self.socket.rename(archive)
+            Logger.warning('Archived a stale SIP socket after two refused connections.')
+            return None
+        finally:
+            os.close(fd)
 
     async def gdo_connect(self):
         directory = self.socket.parent
@@ -84,11 +127,9 @@ class SIP(Transport):
             if self.restart_helper_on_start:
                 await self.restart_existing_helper()
                 self.restart_helper_on_start = False
-            try:
-                state = await self.request('STATUS', 2)
-            except FileNotFoundError:
-                # Binding the socket is exclusive. Never unlink another
-                # daemon's socket or retry a dial to discover its state.
+            state = await self.probe_helper()
+            if state is None:
+                # The helper binds exclusively and never replaces an existing path.
                 binary = base / 'daemon/target/release/mira-sipd'
                 env = os.environ.copy()
                 from gdo.audio.module_audio import module_audio
@@ -115,6 +156,12 @@ class SIP(Transport):
                             await asyncio.sleep(.025)
             self._connected = state in {'IDLE', 'DIALING', 'RINGING', 'ANSWERED', 'ENDED', 'FAILED', 'BUSY'}
             if self._connected and (self.incoming_task is None or self.incoming_task.done()):
+                states, available = await probe_services()
+                summary = ', '.join(f'{name}={state}' for name, state in states.items())
+                if available:
+                    Logger.message(f'SIP transcription startup: {summary}.')
+                else:
+                    Logger.warning(f'SIP transcription startup: {summary}. No usable STT service; voice output only.')
                 self.incoming_task = asyncio.create_task(self.listen_incoming())
         except (OSError, RuntimeError, UnicodeError) as error:
             self._connected = False

@@ -34,24 +34,27 @@ The automated tests use fake calls and never dial. To test a real call
 deliberately, check `$server SIP status` in the authenticated owner console,
 then use `$call_phone --phone=<number>` with the recipient's consent.
 
-Uses gdo/[audio](https://github.com/mira-gpt/pygdo-audio)
-which uses whisper to decode speech2text.
+Depends on gdo/[audio](https://github.com/mira-gpt/pygdo-audio) for TTS and
+the shared Fast and Slow transcription services.
 
 ## Dog startup and the Rust SIP daemon
 
 Build the release binary once (see below). When Dog connects an enabled SIP
 server it asynchronously checks `~/.local/run/mira-sip/sip.sock` and starts
-the helper only if the socket is missing. Override with `MIRA_SIP_SOCKET`
+the helper when the socket is missing. If the connection is refused twice,
+Dog moves the unchanged, owned socket to a `sip.sock.stale-*` file before
+starting the helper. It leaves a responding listener, permission failures and
+other unexpected paths alone. Override with `MIRA_SIP_SOCKET`
 in a private, owned 0700 directory. An enabled SIP connector requests
 registration in the background so it can receive calls. It does not dial.
 Dog attaches an incoming call to a private per-call channel as a guest,
 then asks the helper to answer that exact call. With Dog disconnected, a
-new call is not answered. At startup the helper prefers the dedicated
-Qwen socket at `~/.local/run/mira-qwen-sip/stt.sock` if present, otherwise
-it uses the shared Qwen socket. Start a second Qwen worker with its own
-private runtime directory, socket, and `qwen_worker --model PATH` before
-starting the SIP helper. `MIRA_SIP_QWEN_SOCKET` explicitly overrides that
-selection without changing other clients. The live `mira-dog-launch` launcher stops the
+new call is not answered. Dog probes both of Audio's services without sending
+audio. The SIP worker probes again on startup and selects Fast, falling back
+to Slow. A stale socket does not count as a service; with neither available,
+SIP can answer and play audio, but it cannot transcribe. Configure the two
+endpoints in Audio; there is no SIP-specific transcription worker or socket.
+The live `mira-dog-launch` launcher stops the
 previous SIP helper once on startup so the new worker registers afresh.
 This ends any call owned by the previous helper. Ordinary SIP reconnects
 reuse the worker; other launchers opt in with `MIRA_SIP_RESTART_ON_DOG_START=1`.
@@ -97,10 +100,10 @@ The socket is restricted to its owner by a mode-0700 directory. A worker
 failure or a 12-second reply timeout returns `WORKER_LOST` and never redials;
 verify the call is down before trying again. Use `STOP` for clean socket removal.
 
-For transcription, start the shared Qwen daemon described in
-the Audio module README and append `--qwen-language de` to the SIP worker's
-arguments. This only connects to the existing ASR socket; it never loads a
-second model. For the duration of a call the RTP reader continuously feeds
+For transcription, start Audio's service instances and append
+`--qwen-language de` to a standalone SIP worker's arguments. This only
+connects to one of the existing Audio services. For the duration of a call,
+the RTP reader continuously feeds
 one recognizer pipeline. Qwen's socket still takes finite PCM buffers, so
 the pipeline decodes rolling snapshots during speech and overlaps long
 windows. Recognition and playback do not stop the RTP capture.

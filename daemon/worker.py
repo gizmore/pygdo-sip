@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 from uuid import uuid4
+from gdo.audio.stt_services import probe_services
 from gdo.sip.daemon.streaming import CallSpeech
 
 
@@ -426,16 +427,7 @@ class OutboundWorker:
         return 'OK'
 
 
-def sip_qwen_socket():
-    from gdo.audio.qwen_socket import shared_qwen_socket
-
-    if path := os.environ.get('MIRA_SIP_QWEN_SOCKET'):
-        return Path(path).expanduser()
-    dedicated = Path.home() / '.local/run/mira-qwen-sip/stt.sock'
-    return dedicated if dedicated.is_socket() else shared_qwen_socket()
-
-
-async def run(secrets, output, qwen_language=None, qwen_socket=None):
+async def run(secrets, output, qwen_language=None, auto_qwen=False):
     from gdo.base.Logger import Logger
     from gdo.sip.connector.SIP import SIP
 
@@ -447,17 +439,15 @@ async def run(secrets, output, qwen_language=None, qwen_socket=None):
             await worker.incoming(call)
 
     qwen = None
-    if qwen_language:
+    if qwen_language or auto_qwen:
         from gdo.audio.qwen_socket import QwenSocketBackend
+        _, path = await probe_services()
         try:
-            path = qwen_socket if qwen_socket is not None else sip_qwen_socket()
-            if not path.is_socket():
-                raise RuntimeError('SIP Qwen daemon socket is missing.')
-            qwen = QwenSocketBackend(path, qwen_language)
-            Logger.debug('SIP ASR using ' + (
-                'dedicated Qwen socket.' if path == Path.home() / '.local/run/mira-qwen-sip/stt.sock'
-                else 'configured or shared Qwen socket.'))
-        except (RuntimeError, ValueError):
+            if path:
+                qwen = QwenSocketBackend(path, qwen_language or 'de')
+            elif qwen_language:
+                raise ValueError('SIP Qwen daemon is unavailable.')
+        except ValueError:
             print('ASR_UNAVAILABLE', file=output, flush=True)
             return
     vad_factory = None
@@ -522,7 +512,7 @@ def main():
     parser.add_argument('--live', required=True, type=Path, metavar='SECRETS_TOML')
     parser.add_argument('--qwen-language', metavar='ISO639_1')
     parser.add_argument('--auto-qwen', action='store_true',
-                        help='Use the dedicated or shared Qwen socket at worker startup.')
+                        help='Use Audio Fast or fall back to Audio Slow at worker startup.')
     args = parser.parse_args()
     # Keep third-party prints separate from the protocol, including during
     # import. The helper is deliberately silent about its SIP account.
@@ -536,11 +526,7 @@ def main():
 
         with tempfile.TemporaryDirectory(prefix='mira-sip-worker-') as logs:
             Logger.init(logs + os.sep)
-            language = args.qwen_language
-            stt_socket = sip_qwen_socket() if language or args.auto_qwen else None
-            if args.auto_qwen and not language and stt_socket.is_socket():
-                language = 'de'
-            asyncio.run(run(args.live, output, language, stt_socket))
+            asyncio.run(run(args.live, output, args.qwen_language, args.auto_qwen))
 
 
 if __name__ == '__main__':
