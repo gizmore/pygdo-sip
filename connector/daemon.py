@@ -8,10 +8,14 @@ import stat
 import sys
 import time
 
+from redis.exceptions import RedisError
+
 from gdo.base.Logger import Logger
+from gdo.core.GDO_User import GDO_User
 from gdo.core.GDT_UserType import GDT_UserType
 from gdo.audio.stt_services import probe_services
-from gdo.sip.connector.SIP import SIP as Transport, SIPCall, chatstream_begin
+from gdo.sip.CallSme import CallSme
+from gdo.sip.connector.SIP import SIP as Transport, SIPCall, chatstream_begin, phone_dialstring, phone_username
 
 
 class SIP(Transport):
@@ -161,7 +165,7 @@ class SIP(Transport):
                 if available:
                     Logger.message(f'SIP transcription startup: {summary}.')
                 else:
-                    Logger.warning(f'SIP transcription startup: {summary}. No usable STT service; voice output only.')
+                    Logger.warning(f'SIP transcription startup: {summary}. Voice output only until STT is ready.')
                 self.incoming_task = asyncio.create_task(self.listen_incoming())
         except (OSError, RuntimeError, UnicodeError) as error:
             self._connected = False
@@ -186,23 +190,25 @@ class SIP(Transport):
                 return
             while self._connected:
                 reply = await self.request('INCOMING', 15)
-                if match := re.fullmatch(r'CALL ([a-f0-9]{32})', reply):
+                if match := re.fullmatch(r'CALL ([a-f0-9]{32})(?: ([0-9]{7,32}))?', reply):
                     if not any(s.call_id == match[1] for s in self._calls.values()):
-                        await self.attach_incoming(match[1])
+                        await self.attach_incoming(match[1], match[2])
                 elif reply != 'NO_CALL':
                     raise RuntimeError('Unexpected incoming call reply.')
                 await asyncio.sleep(.5)
         except (OSError, ValueError, RuntimeError) as error:
             Logger.warning(f'SIP incoming listener stopped: {type(error).__name__}.')
 
-    async def attach_incoming(self, token):
-        # Caller ID is not authentication. Give the call its own guest identity.
-        username = 'ghost-' + token
+    async def attach_incoming(self, token, caller_number=None):
+        # A supplied number identifies the SIP contact, never a verified login.
+        caller_number = phone_dialstring(caller_number)
+        username = phone_username(caller_number) or 'ghost-' + token
         user = await self._server.get_or_create_user(username, 'SIP caller', GDT_UserType.GHOST)
         channel = self._server.get_or_create_channel('call-' + token, 'Incoming SIP call', user)
         await self._server.on_user_joined(user, channel)
-        await channel.on_user_joined(user)
-        session = SIPCall(None, user, channel, call_id=token)
+        # Register channel membership without a live welcome for a private call.
+        await channel.on_user_joined(user, snapshot=True)
+        session = SIPCall(None, user, channel, call_id=token, caller_number=caller_number)
         self._calls[channel.get_id()] = session
         try:
             if await self.request('ACCEPT ' + token, 15) == 'OK':
@@ -241,10 +247,13 @@ class SIP(Transport):
                     identity = await self.request('CALLID', 3)
                     if identity == 'CALL ' + session.call_id:
                         session.chat_started = True
+                        if not session.outgoing:
+                            await self.offer_sme(session)
                         await self.emit(session, chatstream_begin(session.channel.get_id()))
                     elif identity != 'NO_CALL' or state not in ('DIALING', 'RINGING'):
                         break
                 if session.chat_started:
+                    await self.poll_sme(session)
                     disposition = await self.forward_transcript(session)
                     if disposition == 'NO_CALL':
                         break
@@ -254,7 +263,58 @@ class SIP(Transport):
         except (OSError, ValueError, RuntimeError) as error:
             Logger.warning(f'SIP call bridge stopped: {type(error).__name__}.')
         finally:
+            await self.close_sme(session)
             await self.gdo_call_hanged_up(session)
+
+    async def offer_sme(self, session):
+        """Speak the challenge on the token-bound media path, not through Mira."""
+        channel_id = session.channel.get_id()
+        try:
+            code = await asyncio.to_thread(CallSme.issue, channel_id, session.call_id)
+        except (RedisError, ValueError):
+            Logger.warning('SIP call confirmation is unavailable.')
+            return
+        session.sme_deadline = time.monotonic() + CallSme.TTL + CallSme.RESULT_TTL
+        channel = ' '.join(str(channel_id))
+        digits = ' '.join(code)
+        try:
+            await self._speak(session,
+                              f'Du kannst diesen Anruf im GDO-Webkonto unter Telefonanruf bestätigen zuordnen. '
+                              f'Kanalnummer: {channel}. Einmalcode: {digits}.')
+        except (RuntimeError, OSError, UnicodeError):
+            await self.close_sme(session)
+            Logger.warning('SIP call confirmation prompt was not queued.')
+
+    async def poll_sme(self, session):
+        now = time.monotonic()
+        if now >= session.sme_deadline or now < session.sme_poll_at or session.is_authenticated():
+            return
+        session.sme_poll_at = now + .5
+        try:
+            account_id = await asyncio.to_thread(CallSme.take, session.channel.get_id(), session.call_id)
+        except (RedisError, ValueError):
+            return
+        if not account_id or self._calls.get(session.channel.get_id()) is not session:
+            return
+        if await self.request('CALLID', 3) != 'CALL ' + session.call_id:
+            return
+        account = GDO_User.table().select().where(f'user_id={account_id}').first().nocache().exec().fetch_object()
+        if not account or account.is_deleted() or not account.is_member():
+            return
+        session.sme_account = account
+        try:
+            await self._speak(session, 'Dieses Gespräch ist jetzt deinem GDO-Konto zugeordnet.')
+        except (RuntimeError, OSError, UnicodeError):
+            pass
+
+    async def close_sme(self, session):
+        session.sme_account = None
+        if session.sme_deadline:
+            session.sme_deadline = 0
+            try:
+                await asyncio.to_thread(CallSme.revoke, session.channel.get_id(), session.call_id)
+            except RedisError:
+                pass  # The bounded Redis TTL also closes an orphaned request.
 
     async def _speak(self, session, text):
         reply = ' '.join(text.split()).encode('utf-8')

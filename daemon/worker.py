@@ -202,6 +202,14 @@ class OutboundWorker:
             return
         self.bind_call(call, incoming=True)
 
+    def incoming_response(self):
+        if self.state != 'RINGING' or not self.call_id:
+            return 'NO_CALL'
+        from gdo.sip.GDT_Phone import GDT_Phone
+
+        number = GDT_Phone.normalize_number(getattr(self.call, 'caller_id', None))
+        return f'CALL {self.call_id}' + (f' {number}' if number else '')
+
     async def accept(self, token):
         if self.state != 'RINGING' or token != self.call_id:
             return 'NO_CALL'
@@ -439,13 +447,16 @@ async def run(secrets, output, qwen_language=None, auto_qwen=False):
             await worker.incoming(call)
 
     qwen = None
-    if qwen_language or auto_qwen:
+    if auto_qwen:
+        from gdo.audio.qwen_socket import SharedQwenBackend
+        qwen = SharedQwenBackend(qwen_language or 'de')
+    elif qwen_language:
         from gdo.audio.qwen_socket import QwenSocketBackend
         _, path = await probe_services()
         try:
             if path:
-                qwen = QwenSocketBackend(path, qwen_language or 'de')
-            elif qwen_language:
+                qwen = QwenSocketBackend(path, qwen_language)
+            else:
                 raise ValueError('SIP Qwen daemon is unavailable.')
         except ValueError:
             print('ASR_UNAVAILABLE', file=output, flush=True)
@@ -467,7 +478,7 @@ async def run(secrets, output, qwen_language=None, auto_qwen=False):
             elif request == 'LISTEN':
                 response = await worker.listen()
             elif request == 'INCOMING':
-                response = ('CALL ' + worker.call_id) if worker.state == 'RINGING' else 'NO_CALL'
+                response = worker.incoming_response()
             elif request.startswith('ACCEPT '):
                 response = await worker.accept(request[7:])
             elif request == 'CALLID':

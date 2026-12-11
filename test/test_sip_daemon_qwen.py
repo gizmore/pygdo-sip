@@ -48,14 +48,35 @@ class SipDaemonQwenTest(unittest.IsolatedAsyncioTestCase):
 
         async def accept(command, _timeout):
             self.assertEqual('ACCEPT ' + token, command)
-            channel.on_user_joined.assert_awaited_once()
+            channel.on_user_joined.assert_awaited_once_with(sip._calls['27'].user, snapshot=True)
             self.assertEqual(token, sip._calls['27'].call_id)
             return 'OK'
 
         sip.request = accept
-        await sip.attach_incoming(token)
+        await sip.attach_incoming(token, '004915112345678')
         await sip._calls['27'].task
         sip.watch_call.assert_awaited_once_with(sip._calls['27'])
+        self.assertEqual('004915112345678', sip._calls['27'].caller_number)
+        sip._server.get_or_create_user.assert_awaited_once_with(
+            '4915112345678', 'SIP caller', 'ghost',
+        )
+        self.assertTrue(sip.gdo_needs_authentication())
+
+    async def test_each_call_without_a_number_has_its_own_guest(self):
+        from gdo.sip.connector.daemon import SIP
+        sip = SIP()
+        sip._server = Mock(get_or_create_user=AsyncMock(), on_user_joined=AsyncMock())
+        sip._server.get_or_create_channel.side_effect = [
+            Mock(on_user_joined=AsyncMock(), get_id=Mock(return_value=str(i))) for i in (27, 28)
+        ]
+        sip.request = AsyncMock(return_value='OK')
+        sip.watch_call = AsyncMock()
+        await sip.attach_incoming('a' * 32)
+        await sip.attach_incoming('b' * 32, 'anonymous')
+        await asyncio.gather(*(session.task for session in sip._calls.values()))
+        self.assertEqual(['ghost-' + prefix * 32 for prefix in ('a', 'b')],
+                         [call.args[0] for call in sip._server.get_or_create_user.await_args_list])
+        self.assertTrue(all(session.caller_number is None for session in sip._calls.values()))
 
     async def test_incoming_call_waits_for_matching_accept_and_blocks_other_calls(self):
         worker = OutboundWorker(Mock())
@@ -64,6 +85,11 @@ class SipDaemonQwenTest(unittest.IsolatedAsyncioTestCase):
         other = Mock(busy=AsyncMock())
         await worker.incoming(call)
         token = worker.call_id
+        self.assertEqual(f'CALL {token}', worker.incoming_response())
+        call.caller_id = '+49 151 12345678'
+        self.assertEqual(f'CALL {token} 004915112345678', worker.incoming_response())
+        call.caller_id = 'anonymous'
+        self.assertEqual(f'CALL {token}', worker.incoming_response())
         self.assertEqual('RINGING', worker.state)
         self.assertEqual('NO_CALL', worker.next_transcript(token))
         self.assertEqual('NO_CALL', await worker.accept('0' * 32))

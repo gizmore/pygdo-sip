@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 import random
 import re
+import shlex
 import socket
 import struct
 import tempfile
@@ -19,7 +20,7 @@ from gdo.base.Render import Mode
 from gdo.core.Connector import Connector
 from gdo.core.GDO_Server import GDO_Server
 from gdo.core.GDT_UserType import GDT_UserType
-from gdo.mira.util import chat_show_context, send_to_mira
+from gdo.mira.util import send_to_mira
 from gdo.sip.GDT_Phone import GDT_Phone
 
 
@@ -509,12 +510,23 @@ class SIPCall:
     call_id: str = field(default_factory=lambda: uuid4().hex)
     speech: SpeechTurn | None = None
     outgoing: bool = False
-    greeted: bool = False
     chat_started: bool = False
     task: asyncio.Task | None = None
     received_frames: int = 0
     transcript_sequence: int = 0
     monitor_task: asyncio.Task | None = None
+    caller_number: str | None = None
+    caller_hints: str | None = None
+    sme_account: object | None = None
+    sme_deadline: float = 0
+    sme_poll_at: float = 0
+
+    @property
+    def call_user(self):
+        return self.sme_account if self.sme_account is not None else self.user
+
+    def is_authenticated(self):
+        return self.sme_account is not None
 
 
 class SIP(Connector):
@@ -646,7 +658,7 @@ class SIP(Connector):
         channel = self._server.get_or_create_channel(f'call-{uuid4().hex}', username, user)
         await self._server.on_user_joined(user, channel)
         await channel.on_user_joined(user)
-        session = SIPCall(call, user, channel)
+        session = SIPCall(call, user, channel, caller_number=phone_dialstring(getattr(call, 'caller_id', None)))
         session.speech = SpeechTurn(lambda frames: self.transcribe(session, frames))
         self._calls[channel.get_id()] = session
         call.on_frame_received(lambda frame: self.gdo_audio_frame(session, frame))
@@ -703,9 +715,6 @@ class SIP(Connector):
         if not session.chat_started:
             session.chat_started = True
             await self.emit(session, chatstream_begin(session.channel.get_id()))
-        if not session.greeted:
-            session.greeted = True
-            await session.call.call_handler.say('Hallo, wie kann ich helfen?')
         if session.monitor_task is None:
             session.monitor_task = asyncio.create_task(self.gdo_monitor_rtp(session))
 
@@ -772,17 +781,69 @@ class SIP(Connector):
                 profile=model,
             )
 
-    async def emit(self, session: SIPCall, event: str) -> None:
-        """Deliver SIP conversation events to Mira's local event bridge.
+    def pilot_match(self, session: SIPCall) -> bool:
+        caller = phone_username(session.caller_number)
+        if session.outgoing or caller is None:
+            return False
+        try:
+            configured = load_secrets(self.secrets_path()).get('pilot_phone')
+        except (OSError, ValueError):
+            return False
+        return caller == phone_username(configured)
 
-        ChatStream is an internal agent event, not a public IRC message.  The
-        Mira bridge preserves the complete event envelope, including call and
-        sequence metadata, and routes it directly to the agent terminal.
-        """
-        name = {'$chatstreambegin': 'call_begin', '$chatstream': 'transcript',
-                '$chatstreamend': 'call_end'}.get(event.partition(' ')[0], 'call_event')
-        self.message_flow('in', 'session', 'received', event=name, layer='adapter')
-        await asyncio.to_thread(send_to_mira, chat_show_context(event), interrupt=False)
+    async def emit(self, session: SIPCall, event: str) -> None:
+        """Publish the private SIP envelope without public show context."""
+        from gdo.mira.module_mira import module_mira
+
+        header, separator, body = event.partition('\n')
+        prefix, _, arguments = header.partition(' ')
+        kind = {'$chatstreambegin': 'begin', '$chatstream': 'transcript',
+                '$chatstreamend': 'end'}.get(prefix)
+        if not kind:
+            raise ValueError('Unrecognized SIP event.')
+        channel_id = arguments.partition(' ')[0]
+        if not re.fullmatch(r'[1-9][0-9]*', channel_id) or channel_id != str(session.channel.get_id()):
+            raise ValueError('SIP event does not match the call channel.')
+        try:
+            base_language = module_mira.instance().get_config_val('mira_ticker_baselang')
+        except Exception:
+            base_language = None
+        if not isinstance(base_language, str) or not re.fullmatch(r'[a-z]{2,3}', base_language):
+            base_language = 'en'
+        header = f'$sipcall {arguments} --event={kind}'
+        header += (
+            f' --reply-in={channel_id}'
+            + module_mira.chat_display_hint('chan-name', 'SIP call')
+            + f' --trigger={shlex.quote(module_mira.chat_trigger(session.channel))}'
+            f' --mic-lang={module_mira.microphone_language()} --ticker-baselang={base_language}'
+            ' --live=off --show-host=unknown'
+        )
+        if session.caller_hints is None:
+            session.caller_hints = ''
+            if not session.outgoing and session.caller_number:
+                # This SIP user is named for the reported number, not a verified principal.
+                linked = session.user.get_effective_user()
+                if linked.get_id() != session.user.get_id():
+                    session.caller_hints = (
+                        module_mira.chat_display_hint('linked-account', linked.get_name_sid())
+                        + module_mira.chat_display_hint('user-name', linked.get_displayname())
+                        + ' --identity=unverified'
+                    )
+        if session.is_authenticated():
+            account = session.call_user
+            header += (
+                module_mira.chat_display_hint('verified-account', account.get_name_sid())
+                + module_mira.chat_display_hint('verified-displayname', account.get_displayname())
+                + ' --identity=verified'
+            )
+        else:
+            header += session.caller_hints
+        if kind == 'begin':
+            header += ' --direction=' + ('outgoing' if session.outgoing else 'incoming')
+            if self.pilot_match(session):
+                header += ' --pilot-match=1'
+        self.message_flow('in', 'session', 'received', event=kind, layer='adapter')
+        await asyncio.to_thread(send_to_mira, header + separator + body, interrupt=False)
 
     async def gdo_send_to_channel(self, msg: Message):
         channel = msg._env_channel

@@ -92,7 +92,7 @@ class HelperRestartTest(IsolatedAsyncioTestCase):
                 spawn.assert_awaited_once()
                 asr.assert_awaited_once()
                 warn.assert_any_call(
-                    'SIP transcription startup: fast=unavailable, slow=unavailable. No usable STT service; voice output only.')
+                    'SIP transcription startup: fast=unavailable, slow=unavailable. Voice output only until STT is ready.')
             await sip.incoming_task
             sip.listen_incoming.assert_awaited_once()
             archived, = Path(directory).glob('sip.sock.stale-*')

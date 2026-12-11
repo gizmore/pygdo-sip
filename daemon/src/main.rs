@@ -53,6 +53,19 @@ struct Worker {
     replies: Receiver<String>,
 }
 
+fn valid_call_reply(request: &str, payload: &str) -> bool {
+    let (id, number) = match payload.split_once(' ') {
+        Some((id, number)) if request == "INCOMING" => (id, Some(number)),
+        Some(_) => return false,
+        None => (payload, None),
+    };
+    id.len() == 32
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+        && number.map_or(true, |number| {
+            (7..=32).contains(&number.len()) && number.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
 impl Worker {
     fn start(program: &OsString, args: &[OsString]) -> io::Result<Self> {
         let mut child = Command::new(program)
@@ -99,8 +112,7 @@ impl Worker {
                 | "TURN"
                 | "QUEUED"
                 | "NO_CALL"
-        ) || reply.strip_prefix("CALL ").is_some_and(|id|
-            id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        ) || reply.strip_prefix("CALL ").is_some_and(|payload| valid_call_reply(request, payload))
         || ["TEXT ", "PART ", "TAIL "].iter().any(|prefix| reply.strip_prefix(prefix).is_some_and(|encoded| {
             !encoded.is_empty() && encoded.len() % 2 == 0
                 && encoded.bytes().all(|b| b.is_ascii_hexdigit())
