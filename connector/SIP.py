@@ -530,6 +530,10 @@ class SIPCall:
 
 
 class SIP(Connector):
+    @classmethod
+    def gdo_launch_level(cls) -> int:
+        return 2
+
     def __init__(self):
         super().__init__()
         self._account = None
