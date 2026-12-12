@@ -47,11 +47,12 @@ incoming daemon calls the number is a lookup hint, not authentication and
 not authorization to act as the linked account. The number itself is not
 included in Mira's call events, and the linked account is not shown to the caller.
 
-Recognised speech is sent through the same Mira bridge as
+Recognised call speech is sent directly to Mira as
 `$sipcall <channel_id> --lang=de --call=… --seq=… --status=final --event=transcript`, followed
 by the transcript text. SIP is event-driven: no wake word or "Mira" address
-is required; every recognised turn is forwarded immediately.
-SIP events do not send Ctrl+C to the agent console.
+is required; every recognised turn is forwarded immediately. The SIP
+chatstream overrides ordinary event delivery: it is not batched and
+does not send Ctrl+C to the agent console.
 
 Replies are bidirectional: a normal PyGDO `send_to_channel()` addressed to
 that exact active channel is rendered through TTS/PCM into that call only.

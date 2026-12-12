@@ -3,6 +3,7 @@ from unittest.mock import Mock, patch
 from shlex import split
 
 from gdo.mira.module_mira import module_mira
+from gdo.mira.util import send_sip_chatstream_to_mira
 from gdo.sip.connector.SIP import SIP, SIPCall
 
 
@@ -26,11 +27,11 @@ class SIPAgentDeliveryTest(unittest.IsolatedAsyncioTestCase):
              '$sipcall 12 --lang=de --call=call-42 --seq=1 --status=ended --reply=0 --event=transcript\nBye'),
         ):
             with self.subTest(event=event), \
-                 patch('gdo.sip.connector.SIP.send_to_mira') as send:
+                 patch('gdo.sip.connector.SIP.send_sip_chatstream_to_mira') as send:
                 await connector.emit(session, event)
                 send.assert_called_once()
                 dispatched = send.call_args.args[0]
-                self.assertEqual({'interrupt': False}, send.call_args.kwargs)
+                self.assertFalse(send.call_args.kwargs)
                 actual_header, _, actual_body = dispatched.partition('\n')
                 expected_header, _, expected_body = expected.partition('\n')
                 self.assertTrue(actual_header.startswith(expected_header))
@@ -44,7 +45,7 @@ class SIPAgentDeliveryTest(unittest.IsolatedAsyncioTestCase):
         connector = SIP()
         begin = '$chatstreambegin 12 --lang=de'
         with patch('gdo.sip.connector.SIP.load_secrets', return_value={'pilot_phone': '+49 151 12345678'}), \
-                patch('gdo.sip.connector.SIP.send_to_mira') as send:
+                patch('gdo.sip.connector.SIP.send_sip_chatstream_to_mira') as send:
             for number, outgoing, matched in (
                 ('004915112345678', False, True), ('004915112345678', True, False),
                 ('004915112300000', False, False), (None, False, False),
@@ -63,7 +64,7 @@ class SIPAgentDeliveryTest(unittest.IsolatedAsyncioTestCase):
         session = SIPCall(object(), self.user, self.channel, caller_number='004915112345678')
         connector = SIP()
         with patch.object(connector, 'pilot_match', return_value=False), \
-                patch('gdo.sip.connector.SIP.send_to_mira') as send:
+                patch('gdo.sip.connector.SIP.send_sip_chatstream_to_mira') as send:
             await connector.emit(session, '$chatstreambegin 12 --lang=de')
             await connector.emit(session, '$chatstream 12 --lang=de --status=final\nhello')
             for entry in send.call_args_list:
@@ -77,3 +78,14 @@ class SIPAgentDeliveryTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, 'match the call channel'):
                 await connector.emit(session, '$chatstreambegin 13 --lang=de')
             self.assertEqual(2, send.call_count)
+
+    def test_sip_override_bypasses_the_default_route_without_interrupting(self):
+        event = '$sipcall 12 --event=transcript\nHallo'
+        with (patch('gdo.mira.util.send_to_mira') as ordinary,
+              patch('gdo.mira.util._deliver_to_mira') as direct):
+            send_sip_chatstream_to_mira(event)
+            direct.assert_called_once_with(event, interrupt=False)
+            ordinary.assert_not_called()
+            with self.assertRaises(ValueError):
+                send_sip_chatstream_to_mira('$chat ordinary event')
+            self.assertEqual(1, direct.call_count)

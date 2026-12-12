@@ -20,7 +20,7 @@ from gdo.base.Render import Mode
 from gdo.core.Connector import Connector
 from gdo.core.GDO_Server import GDO_Server
 from gdo.core.GDT_UserType import GDT_UserType
-from gdo.mira.util import send_to_mira
+from gdo.mira.util import send_sip_chatstream_to_mira
 from gdo.sip.GDT_Phone import GDT_Phone
 
 
@@ -847,7 +847,7 @@ class SIP(Connector):
             if self.pilot_match(session):
                 header += ' --pilot-match=1'
         self.message_flow('in', 'session', 'received', event=kind, layer='adapter')
-        await asyncio.to_thread(send_to_mira, header + separator + body, interrupt=False)
+        await asyncio.to_thread(send_sip_chatstream_to_mira, header + separator + body)
 
     async def gdo_send_to_channel(self, msg: Message):
         channel = msg._env_channel

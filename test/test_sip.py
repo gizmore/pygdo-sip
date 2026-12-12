@@ -332,13 +332,13 @@ class SIPTest(unittest.IsolatedAsyncioTestCase):
         session = SIPCall(object(), object(), SimpleNamespace(get_id=lambda: 12, get_trigger=lambda: '$'))
         event = '$chatstreambegin 12 --lang=de'
 
-        with patch('gdo.sip.connector.SIP.send_to_mira') as send:
+        with patch('gdo.sip.connector.SIP.send_sip_chatstream_to_mira') as send:
             await connector.emit(session, event)
 
         send.assert_called_once()
         self.assertIn('$sipcall 12 --lang=de --event=begin', send.call_args.args[0])
         self.assertIn('--direction=incoming', send.call_args.args[0])
-        self.assertEqual({'interrupt': False}, send.call_args.kwargs)
+        self.assertFalse(send.call_args.kwargs)
 
     async def test_response_is_spoken_only_on_its_active_call_channel(self):
         spoken = []
